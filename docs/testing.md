@@ -77,6 +77,7 @@ Every log run must also pass its recorded exit and VCF hash checks. Recording st
 - a one-character non-ASCII GT allele
 - a marker that Beagle 5.4 rejects: END= before POS, a REF allele with a character other than A, C, G, T or N, and a repeated allele
 - the Beagle 5.5 parameters `initial-lr=` and `window-markers=`, which Beagle 5.4 does not know
+- a truncated gzip target whose current batch also contains a malformed line. Both tools must report the read error because they read the batch before parsing it.
 - a bref3 SNV allele code whose permutation index is negative
 - a bref3 header whose sample count overflows when doubled. This case runs for the C build only, because the jar's result depends on its heap size.
 - a first window that MarkerMap rejects, followed by a malformed target line in the target's first 1024 lines. Both tools parse those lines at startup and report the malformed line.

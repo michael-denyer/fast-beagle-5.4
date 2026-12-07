@@ -84,6 +84,13 @@ static span snv_alleles(int snv, int n_alleles) {
     return (span){perm, n_alleles == 1 ? (int)strlen(perm) : 2 * n_alleles - 1};
 }
 
+/* Compare a table row with a field that can contain embedded NUL bytes. */
+static int compare_perm(const char *perm, const char *s, size_t len) {
+    size_t perm_len = strlen(perm);
+    int c = memcmp(perm, s, perm_len < len ? perm_len : len);
+    return c != 0 ? c : (perm_len > len) - (perm_len < len);
+}
+
 /* The index of the permutation that stands for REF '\t' ALT s, or -1. The
  * binary search finds the first entry >= s, which starts with s if any does. */
 static int snv_index(const char *s, size_t len, int n_alleles) {
@@ -91,9 +98,7 @@ static int snv_index(const char *s, size_t len, int n_alleles) {
     int lo = 0, hi = N_SNV_PERMS;
     while (lo < hi) {
         int mid = (lo + hi) >> 1;
-        int c = strncmp(snv_perms[mid], s, len);
-        if (c == 0 && snv_perms[mid][len] != '\0') c = 1;  /* longer entry sorts after s */
-        if (c < 0) lo = mid + 1;
+        if (compare_perm(snv_perms[mid], s, len) < 0) lo = mid + 1;
         else hi = mid;
     }
     if (lo == N_SNV_PERMS) return -1;
