@@ -199,14 +199,17 @@ class OutputFailures(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = root / "target.vcf"
+            # Beagle 5.4 takes an 80-character substring for this diagnostic.
+            long_id = "x" * 80
+            vcf = VCF.replace("\tv1\t", f"\t{long_id}1\t").replace("\tv2\t", f"\t{long_id}2\t")
             for char in ("\u1680", "\u2003", "\u2028", "\u3000", "\u00a0", "\u2007", "\u202f", "\U0001f9ec"):
                 with self.subTest(char=hex(ord(char))):
                     chrom = f"chr{char}1"
-                    target.write_text(VCF.replace("\n1\t", f"\n{chrom}\t"))
+                    target.write_text(vcf.replace("\n1\t", f"\n{chrom}\t"))
                     proc = run({"gt": target, "out": root / "result"})
                     if char in "\u1680\u2003\u2028\u3000":
                         self.assertEqual(proc.returncode, 1, proc.stderr)
-                        self.assertIn("CHROM field contains whitespace", proc.stderr)
+                        self.assertIn("invalid character in CHROM field", proc.stderr)
                     else:
                         self.assertEqual(proc.returncode, 0, proc.stderr)
 
