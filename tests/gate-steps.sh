@@ -110,6 +110,9 @@ step core line-reader make check-line-reader
 step core block-reader make check-block-reader
 step core sliding-window make check-sliding-window
 step core snv-perms make check-snv-perms
+step core security-bounds make check-security-bounds
+step core ibs2-bounds make check-ibs2-bounds
+step core imp-bounds make check-imp-bounds
 step core hmm-updater make check-hmm-updater
 step full java-jar oracle-jar tests/check-oracle.sh java -ea -jar data/beagle.29Oct24.c8e.jar
 step full java-jar failures-jar tests/check-failures.sh java -ea -jar data/beagle.29Oct24.c8e.jar

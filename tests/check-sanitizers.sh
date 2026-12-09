@@ -27,7 +27,7 @@ SAN_CFLAGS=${SAN_CFLAGS:-"-O1 -g -fno-omit-frame-pointer -fsanitize=address,unde
 SAN_CFLAGS="$SAN_CFLAGS -Wno-pass-failed"
 # make does not rebuild objects when only CFLAGS change.
 make -C "$SAN" clean > /dev/null
-make -C "$SAN" CFLAGS="$SAN_CFLAGS" build/beagle check-bgen-unit check-records check-tracker check-markers check-line-reader check-block-reader check-sliding-window check-hmm-updater build/output/bgen_files_fixture \
+make -C "$SAN" CFLAGS="$SAN_CFLAGS" build/beagle check-bgen-unit check-records check-tracker check-markers check-line-reader check-block-reader check-sliding-window check-hmm-updater build/output/bgen_files_fixture build/security/bounds_test build/phase/ibs2_bounds_test build/imp/imp_bounds_test \
   > "$SAN/make.log" 2>&1 || { echo "FAIL sanitizer build or BGEN unit test ($SAN/make.log)"; exit 1; }
 echo "PASS sanitizer build and BGEN unit tests"
 
@@ -51,6 +51,13 @@ if ASAN_OPTIONS=detect_leaks=0 python3 "$ROOT/tests/check_output_failures.py" "$
   echo "PASS sanitizer output refusals"
 else
   echo "FAIL sanitizer output refusals"; fail=1
+fi
+if ASAN_OPTIONS=detect_leaks=0 "$SAN/build/security/bounds_test" \
+    && ASAN_OPTIONS=detect_leaks=0 "$SAN/build/phase/ibs2_bounds_test" \
+    && ASAN_OPTIONS=detect_leaks=0 "$SAN/build/imp/imp_bounds_test"; then
+  echo "PASS sanitizer security bounds tests"
+else
+  echo "FAIL sanitizer security bounds tests"; fail=1
 fi
 # The runs, one per line: name expect tags nthreads mode args...
 runs() {

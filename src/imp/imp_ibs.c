@@ -11,6 +11,8 @@
 #include "imp/imp_ibs.h"
 
 #include <inttypes.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -53,17 +55,32 @@ static int code_step(const imp_data *id, int start, int end, int *seq) {
     int seq_cnt = 2;
     for (int c = start; c < end; ++c) {
         int n_alleles = id->hap_to_seq[c].n_seq;
+        if (n_alleles <= 0 || seq_cnt <= 0
+                || (size_t)seq_cnt > (size_t)INT32_MAX / (size_t)n_alleles
+                || (size_t)seq_cnt * (size_t)n_alleles > SIZE_MAX / sizeof(int)) {
+            util_exit(PROGRAM ": seq_map size overflow (%d * %d)", seq_cnt, n_alleles);
+        }
         size_t size = (size_t)seq_cnt * (size_t)n_alleles;
         int *seq_map = util_malloc(size * sizeof *seq_map);
         memset(seq_map, 0, size * sizeof *seq_map);
+        int prev_cnt = seq_cnt;
         seq_cnt = 1;
         for (int h = n_ref; h < n_haps; ++h) {
-            int index = n_alleles * seq[h] + imp_data_seq(id, c, h);
+            int al = imp_data_seq(id, c, h);
+            if (seq[h] < 0 || seq[h] >= prev_cnt || al < 0 || al >= n_alleles)
+                util_exit(PROGRAM ": sequence index out of bounds");
+            size_t index = (size_t)n_alleles * (size_t)seq[h] + (size_t)al;
             if (seq_map[index] == 0) seq_map[index] = seq_cnt++;
             seq[h] = seq_map[index];
         }
         for (int h = 0; h < n_ref; ++h) {
-            if (seq[h] != 0) seq[h] = seq_map[seq[h] * n_alleles + imp_data_seq(id, c, h)];
+            if (seq[h] != 0) {
+                int al = imp_data_seq(id, c, h);
+                if (seq[h] < 0 || seq[h] >= prev_cnt || al < 0 || al >= n_alleles)
+                    util_exit(PROGRAM ": sequence index out of bounds");
+                size_t index = (size_t)seq[h] * (size_t)n_alleles + (size_t)al;
+                seq[h] = seq_map[index];
+            }
         }
         free(seq_map);
     }

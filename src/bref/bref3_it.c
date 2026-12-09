@@ -35,6 +35,7 @@ typedef struct {
     int n_haps;
     samples samples;
     uint8_t *bytes;          /* 2 bytes per haplotype */
+    uint8_t *hap_seen;       /* lazy bitset for multiallelic duplicate checks */
     ref_gt_rec **buf;        /* the current block's records not yet returned */
     int buf_head, buf_n, buf_cap;
     bool at_end;             /* the end-of-data block has been read */
@@ -132,15 +133,24 @@ static void read_header(bref3_it *it) {
     read_utf(it, &it->str);   /* the program string */
     int n_ids = read_int(it);
     if (n_ids < 0) util_exit("java.lang.NullPointerException: %s has no sample list", it->path);
+    if (n_ids == 0) {
+        util_exit("\nError      :  All samples in the bref3 file have been excluded\nBref3 file :  %s\n\n"
+                "java.lang.Throwable: All samples in the bref3 file have been excluded\n\nTerminating program.", it->path);
+    }
     if (n_ids > INT_MAX / 4) {
         /* Java reads every ID before new byte[2*nHaps] (nHaps = 2*nSamples)
          * throws on the overflowed size. */
         for (int j = 0; j < n_ids; ++j) read_utf(it, &it->str);
         util_exit("java.lang.NegativeArraySizeException: %d", (int)((unsigned)n_ids << 2));
     }
-    char **ids = util_malloc((size_t)(n_ids > 0 ? n_ids : 1) * sizeof *ids);
+    int cap = n_ids < 1024 ? n_ids : 1024;
+    char **ids = util_malloc((size_t)cap * sizeof *ids);
     for (int j = 0; j < n_ids; ++j) {
         read_utf(it, &it->str);
+        if (j == cap) {
+            cap = cap > n_ids / 2 ? n_ids : 2 * cap;
+            ids = util_realloc(ids, (size_t)cap * sizeof *ids);
+        }
         ids[j] = util_strndup(it->str.s, it->str.l);
     }
     bool *is_diploid = util_malloc((size_t)n_ids * sizeof *is_diploid);
@@ -224,7 +234,8 @@ static seq_group *read_hap_to_seq(bref3_it *it, int n_seq) {
     read_fully(it, it->bytes, 2 * (size_t)it->n_haps);
     seq_group *g = seq_group_new(it->n_haps, n_seq);
     for (int k = 0; k < it->n_haps; ++k) {
-        g->hap_to_seq[k] = it->bytes[2 * k] << 8 | it->bytes[2 * k + 1];
+        size_t off = 2 * (size_t)k;
+        g->hap_to_seq[k] = it->bytes[off] << 8 | it->bytes[off + 1];
         if (n_seq > 0 && g->hap_to_seq[k] >= n_seq) util_exit(PROGRAM ": inconsistent data in %s", it->path);
     }
     return g;
@@ -242,6 +253,15 @@ static void read_hap_record(bref3_it *it, ref_gt_rec *rec, seq_group *g) {
     ref_gt_rec_set_seq_coded(rec, g, seq_to_allele);
 }
 
+static void clear_hap_seen(bref3_it *it, const ref_gt_rec *rec, int n_alleles) {
+    for (int a = 0; a < n_alleles; ++a) {
+        const int *list = rec->hap_lists[a];
+        if (list == NULL) continue;
+        int len = rec->hap_list_len[a];
+        for (int k = 0; k < len; ++k) it->hap_seen[(size_t)list[k] >> 3] = 0;
+    }
+}
+
 /* Bref3Reader.readHapCodedRec and RefGTRec.hapCodedInstance: the major allele
  * is the one whose list is absent. The lists are checked after all are read. */
 static void read_allele_record(bref3_it *it, ref_gt_rec *rec) {
@@ -256,12 +276,22 @@ static void read_allele_record(bref3_it *it, ref_gt_rec *rec) {
         rec->hap_lists[a] = NULL;
         if (len == -1) continue;
         if (len < 0) util_exit("java.lang.NegativeArraySizeException: %d", len);
-        int *list = util_malloc((size_t)(len > 0 ? len : 1) * sizeof *list);
-        for (int c = 0; c < len; ++c) list[c] = read_int(it);
+        if (len > it->n_haps) util_exit("java.lang.IllegalArgumentException: invalid array");
+        int cap = len < 1024 ? (len > 0 ? len : 1) : 1024;
+        int *list = util_malloc((size_t)cap * sizeof *list);
+        for (int c = 0; c < len; ++c) {
+            if (c == cap) {
+                cap = cap > len / 2 ? len : 2 * cap;
+                list = util_realloc(list, (size_t)cap * sizeof *list);
+            }
+            list[c] = read_int(it);
+        }
         rec->hap_list_len[a] = len;
         rec->hap_lists[a] = list;
     }
     /* LowMafRefGTRec.checkIndicesAndReturnNullIndex */
+    int non_empty = 0;
+    int total_len = 0;
     for (int a = 0; a < n_alleles; ++a) {
         if (rec->hap_lists[a] == NULL) {
             if (rec->major_allele != -1) util_exit("java.lang.IllegalArgumentException: invalid array");
@@ -270,14 +300,41 @@ static void read_allele_record(bref3_it *it, ref_gt_rec *rec) {
         }
         const int *list = rec->hap_lists[a];
         int len = rec->hap_list_len[a];
-        if (len > 0 && (list[0] < 0 || list[len - 1] >= it->n_haps)) {
-            util_exit("java.lang.IllegalArgumentException: invalid array");
-        }
-        for (int k = 1; k < len; ++k) {
-            if (list[k - 1] >= list[k]) util_exit("java.lang.IllegalArgumentException: invalid array");
+        if (len > 0) {
+            ++non_empty;
+            if (len > it->n_haps - total_len) util_exit("java.lang.IllegalArgumentException: invalid array");
+            total_len += len;
+            if (list[0] < 0 || list[len - 1] >= it->n_haps) {
+                util_exit("java.lang.IllegalArgumentException: invalid array");
+            }
+            for (int k = 1; k < len; ++k) {
+                if (list[k - 1] >= list[k]) util_exit("java.lang.IllegalArgumentException: invalid array");
+            }
         }
     }
     if (rec->major_allele == -1) util_exit("java.lang.IllegalArgumentException: invalid array");
+    if (non_empty > 1) {
+        if (it->hap_seen == NULL) {
+            size_t n_bytes = ((size_t)it->n_haps + 7) >> 3;
+            it->hap_seen = util_malloc(n_bytes);
+            memset(it->hap_seen, 0, n_bytes);
+        }
+        for (int a = 0; a < n_alleles; ++a) {
+            const int *list = rec->hap_lists[a];
+            if (list == NULL) continue;
+            int len = rec->hap_list_len[a];
+            for (int k = 0; k < len; ++k) {
+                size_t h = (size_t)list[k];
+                uint8_t mask = (uint8_t)(1u << (h & 7));
+                if (it->hap_seen[h >> 3] & mask) {
+                    clear_hap_seen(it, rec, a + 1);
+                    util_exit("java.lang.IllegalArgumentException: invalid array");
+                }
+                it->hap_seen[h >> 3] |= mask;
+            }
+        }
+        clear_hap_seen(it, rec, n_alleles);
+    }
 }
 
 /* Bref3Reader.readBlock(dataIn, buffer, nRecs) */
@@ -354,6 +411,7 @@ static void bref3_it_close(void *self) {
     fclose(it->f);
     samples_free(&it->samples);
     free(it->bytes);
+    free(it->hap_seen);
     free(it->str.s);
     free(it->prefix.s);
     free(it->path);

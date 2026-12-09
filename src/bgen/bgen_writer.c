@@ -221,9 +221,17 @@ bgen_rec *bgen_rec_begin(const bgen_writer *bw, bgen_rec *rec, const marker *mk)
     release_calls(rec);
     size_t n = (size_t)bw->samples->n;
     int n_alleles = marker_n_alleles(mk);
+    if (bw->mode == BGEN_PHASED && (n_alleles < 1 || n_alleles > 0xffff))
+        util_exit("bgen: %d alleles is out of range for BGEN", n_alleles);
     rec->mk = mk;
     rec->calls = util_malloc(n * sizeof *rec->calls);
-    rec->hap_q = bw->mode == BGEN_PHASED && n_alleles > 1 ? util_malloc(n * 2 * (size_t)(n_alleles - 1) * sizeof *rec->hap_q) : NULL;
+    if (bw->mode == BGEN_PHASED && n_alleles > 1) {
+        size_t per_sample = 2 * (size_t)(n_alleles - 1);
+        if (n > SIZE_MAX / per_sample / sizeof *rec->hap_q) util_oom();
+        rec->hap_q = util_malloc(n * per_sample * sizeof *rec->hap_q);
+    } else {
+        rec->hap_q = NULL;
+    }
     rec->n_alleles = n_alleles;
     rec->max = bw->max;
     return rec;
@@ -429,12 +437,27 @@ static void probability_block(const bgen_writer *bw, bgen_scratch *sc, const pli
     put_bits(b, probs, 2 * (size_t)n, bw->bits);
 }
 
+enum { BGEN_QUANTISE_STACK_MAX = 256 };
+
 void bgen_quantise(const float *p, int n, uint32_t max, uint32_t *out) {
-    uint32_t q[n];
-    double rem[n];
+    if (n < 1 || n > 0xffff) util_exit("bgen: %d alleles is out of range for BGEN", n);
+    uint32_t q_stack[BGEN_QUANTISE_STACK_MAX];
+    double rem_stack[BGEN_QUANTISE_STACK_MAX];
+    uint32_t *q = q_stack;
+    double *rem = rem_stack;
+    if (n > BGEN_QUANTISE_STACK_MAX) {
+        q = util_malloc((size_t)n * sizeof *q);
+        rem = util_malloc((size_t)n * sizeof *rem);
+    }
     uint32_t sum = 0;
     for (int a = 0; a < n; ++a) {
-        if (!isfinite(p[a])) util_exit(PROGRAM ": bgen=phased: cannot encode a non-finite allele probability");
+        if (!isfinite(p[a])) {
+            if (n > BGEN_QUANTISE_STACK_MAX) {
+                free(q);
+                free(rem);
+            }
+            util_exit(PROGRAM ": bgen=phased: cannot encode a non-finite allele probability");
+        }
         double v = (double)p[a] * max;
         q[a] = (uint32_t)v;
         rem[a] = v - q[a];
@@ -450,6 +473,10 @@ void bgen_quantise(const float *p, int n, uint32_t max, uint32_t *out) {
         ++sum;
     }
     for (int a = 0; a + 1 < n; ++a) out[a] = q[a];
+    if (n > BGEN_QUANTISE_STACK_MAX) {
+        free(q);
+        free(rem);
+    }
 }
 
 /* Deflates sc->block into sc->zbuf and returns the compressed length. */
