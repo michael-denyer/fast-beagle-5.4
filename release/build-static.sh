@@ -57,10 +57,11 @@ fi
 mkdir -p "$htslib_prefix/include/htslib" "$htslib_prefix/lib"
 (
   cd "$libdeflate_src"
+  read -r -a cc_cmd <<< "${CC:-cc}"
   # libdeflate builds from its lib/ sources alone. Both lib/arm and lib/x86
   # have a cpu_features.c, so each object is named after its whole path.
   for src in lib/*.c lib/*/*.c; do
-    "${CC:-cc}" "${lib_cflags[@]}" -c -o "${src//\//_}.o" "$src"
+    "${cc_cmd[@]}" "${lib_cflags[@]}" -c -o "${src//\//_}.o" "$src"
   done
   ar rcs "$htslib_prefix/lib/libdeflate.a" ./*.o
   cp libdeflate.h "$htslib_prefix/include/"

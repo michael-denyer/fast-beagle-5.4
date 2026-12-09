@@ -9,7 +9,8 @@ override CFLAGS += -fopenmp-simd
 override CFLAGS += -fstack-protector-strong -Wformat -Wformat-security -Wvla
 ifeq ($(UNAME_S),Linux)
 override CFLAGS += -fPIE
-ifneq ($(filter -O1 -O2 -O3 -Os -Og,$(CFLAGS)),)
+LAST_OPT := $(lastword $(filter -O%,$(CFLAGS)))
+ifneq ($(filter -O -O1 -O2 -O3 -Os -Og -Oz -Ofast,$(LAST_OPT)),)
 ifeq ($(filter -fsanitize=%,$(CFLAGS)),)
 override CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
 endif
@@ -32,7 +33,7 @@ LDLIBS += -lm -pthread
 HTSLIB_PREFIX ?= $(shell brew --prefix htslib 2>/dev/null)
 ifneq ($(HTSLIB_PREFIX),)
 override CFLAGS += -I$(HTSLIB_PREFIX)/include
-LDFLAGS += -L$(HTSLIB_PREFIX)/lib -Wl,-rpath,$(HTSLIB_PREFIX)/lib
+override LDFLAGS += -L$(HTSLIB_PREFIX)/lib -Wl,-rpath,$(HTSLIB_PREFIX)/lib
 endif
 LINK = $(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ -lhts $(LDLIBS)
 
@@ -56,15 +57,15 @@ install: build/beagle
 
 check-jcompat: $(JCOMPAT_FIXTURES:%=build/jcompat/%.diff)
 
-build/obj/jcompat/fdlibm/%.o: src/jcompat/fdlibm/%.c
+build/obj/jcompat/fdlibm/%.o: src/jcompat/fdlibm/%.c Makefile
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(FDLIBM_CFLAGS) -MMD -MP -c -o $@ $<
 
-build/obj/third_party/%.o: third_party/%.c
+build/obj/third_party/%.o: third_party/%.c Makefile
 	@mkdir -p $(@D)
 	$(CC) $(LIBDEFLATE_CFLAGS) -MMD -MP -c -o $@ $<
 
-build/obj/%.o: src/%.c
+build/obj/%.o: src/%.c Makefile
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
@@ -72,7 +73,7 @@ build/obj/%.o: src/%.c
 
 # build/beagle with one reference marker per imputation work item, in its own
 # object directory so that build/beagle keeps the default.
-build/obj-piece1/imp/imputed_writer.o: src/imp/imputed_writer.c
+build/obj-piece1/imp/imputed_writer.o: src/imp/imputed_writer.c Makefile
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -DPIECE_RECORDS=1 -MMD -MP -c -o $@ $<
 
@@ -179,9 +180,10 @@ check-snv-perms: build/vcf/snv_perms_test
 check-security-bounds: build/security/bounds_test
 	./build/security/bounds_test
 
-build/security/bounds_test: tests/security/bounds_test.c $(filter-out build/obj/main/main.o,$(BEAGLE_OBJ))
+# The bounds test includes utilities.c to instrument allocation request sizes.
+build/security/bounds_test: tests/security/bounds_test.c src/blbutil/utilities.c $(filter-out build/obj/main/main.o build/obj/blbutil/utilities.o,$(BEAGLE_OBJ))
 	@mkdir -p $(@D)
-	$(LINK)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out src/blbutil/utilities.c,$^) -lhts $(LDLIBS)
 
 check-ibs2-bounds: build/phase/ibs2_bounds_test
 	./build/phase/ibs2_bounds_test

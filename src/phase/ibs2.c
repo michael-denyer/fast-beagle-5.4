@@ -115,62 +115,76 @@ static void clust_list_add(clust_list *l, samp_clust c) {
     l->v[l->n++] = c;
 }
 
-static bool genotype_index(const stage1_gt *gt, int m, int s, int n_al, size_t *out) {
+typedef struct {
+    uint32_t g;
+    int pos;
+    bool is_hom;
+} obs_gt;
+
+static int compare_obs_gt(const void *a, const void *b) {
+    const obs_gt *x = a, *y = b;
+    if (x->g != y->g) return x->g < y->g ? -1 : 1;
+    return (x->pos > y->pos) - (x->pos < y->pos);
+}
+
+static bool genotype_index(const stage1_gt *gt, int m, int s, int n_al, uint32_t *out, bool *is_hom) {
     int a1 = allele(gt, m, s << 1);
     int a2 = allele(gt, m, (s << 1) | 1);
     if (a1 < 0 || a2 < 0) return false;
     if (a1 >= n_al || a2 >= n_al) util_exit(PROGRAM ": allele index out of bounds");
-    size_t hi = (size_t)(a1 <= a2 ? a2 : a1);
-    size_t lo = (size_t)(a1 <= a2 ? a1 : a2);
-    *out = ((hi * (hi + 1)) >> 1) + lo;
+    uint64_t hi = (uint64_t)(a1 <= a2 ? a2 : a1);
+    uint64_t lo = (uint64_t)(a1 <= a2 ? a1 : a2);
+    *out = (uint32_t)(((hi * (hi + 1)) >> 1) + lo);
+    *is_hom = a1 == a2;
     return true;
 }
 
-/* Samples missing a genotype join every list: those that exist and those
- * created later. Children keep genotype-index order and need two samples. */
+/* Samples missing a genotype join every observed genotype's list. Children
+ * keep genotype-index order, preserve parent sample order, and need two
+ * samples. Grouping only observed genotypes avoids an O(n_al^2) table. */
 static void partition(const stage1_gt *gt, const samp_clust *parent, int m, clust_list *out) {
     int n_al = n_alleles(gt, m);
     if (n_al < 1) util_exit(PROGRAM ": invalid allele count %d", n_al);
     /* (n_al * (n_al + 1)) / 2 fits in int (<= INT_MAX) iff n_al <= 65535. */
     if (n_al > 65535) util_exit(PROGRAM ": too many alleles (%d) for IBS2 partition", n_al);
-    size_t n_gt = ((size_t)n_al * ((size_t)n_al + 1)) >> 1;
-    if (n_gt > SIZE_MAX / sizeof(int_list)) util_oom();
-    int_list *lists = util_malloc(n_gt * sizeof *lists);
-    bool *created = util_malloc(n_gt * sizeof *created);
-    for (size_t k = 0; k < n_gt; ++k) {
-        lists[k] = (int_list){0};
-        created[k] = false;
-    }
+    if (parent->n == 0) return;
+
+    obs_gt *obs = util_malloc((size_t)parent->n * sizeof *obs);
+    int n_obs = 0;
+    bool sorted = true;
     int_list missing = {0};
     for (int j = 0; j < parent->n; ++j) {
         int s = parent->samples[j];
-        size_t g;
-        if (!genotype_index(gt, m, s, n_al, &g)) {
-            int_list_add(&missing, s);
-            for (size_t k = 0; k < n_gt; ++k) {
-                if (created[k]) int_list_add(&lists[k], s);
-            }
+        uint32_t g;
+        bool is_hom;
+        if (!genotype_index(gt, m, s, n_al, &g, &is_hom)) {
+            int_list_add(&missing, j);
         } else {
-            if (g >= n_gt) util_exit(PROGRAM ": genotype index out of bounds");
-            if (!created[g]) {
-                created[g] = true;
-                for (int i = 0; i < missing.n; ++i) int_list_add(&lists[g], missing.v[i]);
-            }
-            int_list_add(&lists[g], s);
+            if (n_obs > 0 && obs[n_obs - 1].g > g) sorted = false;
+            obs[n_obs++] = (obs_gt){g, j, is_hom};
         }
     }
-    for (size_t k = 0; k < n_gt; ++k) {
-        if (created[k] && lists[k].n > 1) {
-            bool is_hom_gt = false;
-            for (size_t a = 0; a < (size_t)n_al; ++a) is_hom_gt |= k == (((a * (a + 1)) >> 1) + a);
-            clust_list_add(out, (samp_clust){lists[k].v, lists[k].n, parent->is_hom && is_hom_gt});
-        } else {
-            free(lists[k].v);
+    if (!sorted && n_obs > 1) qsort(obs, (size_t)n_obs, sizeof *obs, compare_obs_gt);
+
+    for (int i = 0; i < n_obs;) {
+        int end = i + 1;
+        while (end < n_obs && obs[end].g == obs[i].g) ++end;
+        int total = (end - i) + missing.n;
+        if (total > 1) {
+            int *samples = util_malloc((size_t)total * sizeof *samples);
+            int p = i, q = 0, dst = 0;
+            while (p < end && q < missing.n) {
+                if (obs[p].pos < missing.v[q]) samples[dst++] = parent->samples[obs[p++].pos];
+                else samples[dst++] = parent->samples[missing.v[q++]];
+            }
+            while (p < end) samples[dst++] = parent->samples[obs[p++].pos];
+            while (q < missing.n) samples[dst++] = parent->samples[missing.v[q++]];
+            clust_list_add(out, (samp_clust){samples, total, parent->is_hom && obs[i].is_hom});
         }
+        i = end;
     }
     free(missing.v);
-    free(created);
-    free(lists);
+    free(obs);
 }
 
 /* Excludes samples missing a genotype at more than MAX_MISS_STEP_FREQ of the

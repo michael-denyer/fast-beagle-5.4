@@ -35,6 +35,7 @@ typedef struct {
     int n_haps;
     samples samples;
     uint8_t *bytes;          /* 2 bytes per haplotype */
+    uint8_t *hap_seen;       /* lazy bitset for multiallelic duplicate checks */
     ref_gt_rec **buf;        /* the current block's records not yet returned */
     int buf_head, buf_n, buf_cap;
     bool at_end;             /* the end-of-data block has been read */
@@ -252,6 +253,15 @@ static void read_hap_record(bref3_it *it, ref_gt_rec *rec, seq_group *g) {
     ref_gt_rec_set_seq_coded(rec, g, seq_to_allele);
 }
 
+static void clear_hap_seen(bref3_it *it, const ref_gt_rec *rec, int n_alleles) {
+    for (int a = 0; a < n_alleles; ++a) {
+        const int *list = rec->hap_lists[a];
+        if (list == NULL) continue;
+        int len = rec->hap_list_len[a];
+        for (int k = 0; k < len; ++k) it->hap_seen[(size_t)list[k] >> 3] = 0;
+    }
+}
+
 /* Bref3Reader.readHapCodedRec and RefGTRec.hapCodedInstance: the major allele
  * is the one whose list is absent. The lists are checked after all are read. */
 static void read_allele_record(bref3_it *it, ref_gt_rec *rec) {
@@ -280,6 +290,8 @@ static void read_allele_record(bref3_it *it, ref_gt_rec *rec) {
         rec->hap_lists[a] = list;
     }
     /* LowMafRefGTRec.checkIndicesAndReturnNullIndex */
+    int non_empty = 0;
+    int total_len = 0;
     for (int a = 0; a < n_alleles; ++a) {
         if (rec->hap_lists[a] == NULL) {
             if (rec->major_allele != -1) util_exit("java.lang.IllegalArgumentException: invalid array");
@@ -288,14 +300,41 @@ static void read_allele_record(bref3_it *it, ref_gt_rec *rec) {
         }
         const int *list = rec->hap_lists[a];
         int len = rec->hap_list_len[a];
-        if (len > 0 && (list[0] < 0 || list[len - 1] >= it->n_haps)) {
-            util_exit("java.lang.IllegalArgumentException: invalid array");
-        }
-        for (int k = 1; k < len; ++k) {
-            if (list[k - 1] >= list[k]) util_exit("java.lang.IllegalArgumentException: invalid array");
+        if (len > 0) {
+            ++non_empty;
+            if (len > it->n_haps - total_len) util_exit("java.lang.IllegalArgumentException: invalid array");
+            total_len += len;
+            if (list[0] < 0 || list[len - 1] >= it->n_haps) {
+                util_exit("java.lang.IllegalArgumentException: invalid array");
+            }
+            for (int k = 1; k < len; ++k) {
+                if (list[k - 1] >= list[k]) util_exit("java.lang.IllegalArgumentException: invalid array");
+            }
         }
     }
     if (rec->major_allele == -1) util_exit("java.lang.IllegalArgumentException: invalid array");
+    if (non_empty > 1) {
+        if (it->hap_seen == NULL) {
+            size_t n_bytes = ((size_t)it->n_haps + 7) >> 3;
+            it->hap_seen = util_malloc(n_bytes);
+            memset(it->hap_seen, 0, n_bytes);
+        }
+        for (int a = 0; a < n_alleles; ++a) {
+            const int *list = rec->hap_lists[a];
+            if (list == NULL) continue;
+            int len = rec->hap_list_len[a];
+            for (int k = 0; k < len; ++k) {
+                size_t h = (size_t)list[k];
+                uint8_t mask = (uint8_t)(1u << (h & 7));
+                if (it->hap_seen[h >> 3] & mask) {
+                    clear_hap_seen(it, rec, a + 1);
+                    util_exit("java.lang.IllegalArgumentException: invalid array");
+                }
+                it->hap_seen[h >> 3] |= mask;
+            }
+        }
+        clear_hap_seen(it, rec, n_alleles);
+    }
 }
 
 /* Bref3Reader.readBlock(dataIn, buffer, nRecs) */
@@ -372,6 +411,7 @@ static void bref3_it_close(void *self) {
     fclose(it->f);
     samples_free(&it->samples);
     free(it->bytes);
+    free(it->hap_seen);
     free(it->str.s);
     free(it->prefix.s);
     free(it->path);
