@@ -14,6 +14,7 @@
 #include <inttypes.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -114,34 +115,43 @@ static void clust_list_add(clust_list *l, samp_clust c) {
     l->v[l->n++] = c;
 }
 
-static int genotype_index(const stage1_gt *gt, int m, int s) {
+static bool genotype_index(const stage1_gt *gt, int m, int s, int n_al, size_t *out) {
     int a1 = allele(gt, m, s << 1);
     int a2 = allele(gt, m, (s << 1) | 1);
-    if (a1 < 0 || a2 < 0) return -1;
-    return a1 <= a2 ? ((a2 * (a2 + 1)) >> 1) + a1 : ((a1 * (a1 + 1)) >> 1) + a2;
+    if (a1 < 0 || a2 < 0) return false;
+    if (a1 >= n_al || a2 >= n_al) util_exit(PROGRAM ": allele index out of bounds");
+    size_t hi = (size_t)(a1 <= a2 ? a2 : a1);
+    size_t lo = (size_t)(a1 <= a2 ? a1 : a2);
+    *out = ((hi * (hi + 1)) >> 1) + lo;
+    return true;
 }
 
 /* Samples missing a genotype join every list: those that exist and those
  * created later. Children keep genotype-index order and need two samples. */
 static void partition(const stage1_gt *gt, const samp_clust *parent, int m, clust_list *out) {
     int n_al = n_alleles(gt, m);
-    int n_gt = (n_al * (n_al + 1)) >> 1;
-    int_list *lists = util_malloc((size_t)n_gt * sizeof *lists);
-    bool *created = util_malloc((size_t)n_gt * sizeof *created);
-    for (int k = 0; k < n_gt; ++k) {
+    if (n_al < 1) util_exit(PROGRAM ": invalid allele count %d", n_al);
+    /* (n_al * (n_al + 1)) / 2 fits in int (<= INT_MAX) iff n_al <= 65535. */
+    if (n_al > 65535) util_exit(PROGRAM ": too many alleles (%d) for IBS2 partition", n_al);
+    size_t n_gt = ((size_t)n_al * ((size_t)n_al + 1)) >> 1;
+    if (n_gt > SIZE_MAX / sizeof(int_list)) util_oom();
+    int_list *lists = util_malloc(n_gt * sizeof *lists);
+    bool *created = util_malloc(n_gt * sizeof *created);
+    for (size_t k = 0; k < n_gt; ++k) {
         lists[k] = (int_list){0};
         created[k] = false;
     }
     int_list missing = {0};
     for (int j = 0; j < parent->n; ++j) {
         int s = parent->samples[j];
-        int g = genotype_index(gt, m, s);
-        if (g < 0) {
+        size_t g;
+        if (!genotype_index(gt, m, s, n_al, &g)) {
             int_list_add(&missing, s);
-            for (int k = 0; k < n_gt; ++k) {
+            for (size_t k = 0; k < n_gt; ++k) {
                 if (created[k]) int_list_add(&lists[k], s);
             }
         } else {
+            if (g >= n_gt) util_exit(PROGRAM ": genotype index out of bounds");
             if (!created[g]) {
                 created[g] = true;
                 for (int i = 0; i < missing.n; ++i) int_list_add(&lists[g], missing.v[i]);
@@ -149,10 +159,10 @@ static void partition(const stage1_gt *gt, const samp_clust *parent, int m, clus
             int_list_add(&lists[g], s);
         }
     }
-    for (int k = 0; k < n_gt; ++k) {
+    for (size_t k = 0; k < n_gt; ++k) {
         if (created[k] && lists[k].n > 1) {
             bool is_hom_gt = false;
-            for (int a = 0; a < n_al; ++a) is_hom_gt |= k == ((a * (a + 1)) >> 1) + a;
+            for (size_t a = 0; a < (size_t)n_al; ++a) is_hom_gt |= k == (((a * (a + 1)) >> 1) + a);
             clust_list_add(out, (samp_clust){lists[k].v, lists[k].n, parent->is_hom && is_hom_gt});
         } else {
             free(lists[k].v);

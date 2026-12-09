@@ -1,13 +1,28 @@
 CC ?= cc
 CFLAGS ?= -O2 -g
+UNAME_S := $(shell uname -s)
 # Part of correctness, not tuning: see the plan's Architecture section.
 override CFLAGS += -std=c11 -Wall -Wextra -Werror -ffp-contract=off -fno-fast-math -fwrapv -Isrc -Ithird_party/libdeflate
 # Honours the `#pragma omp simd` lines on the HMM value loops. It links no OpenMP runtime.
 override CFLAGS += -fopenmp-simd
+# Compiler and linker hardening that does not affect IEEE-754 results.
+override CFLAGS += -fstack-protector-strong -Wformat -Wformat-security -Wvla
+ifeq ($(UNAME_S),Linux)
+override CFLAGS += -fPIE
+ifneq ($(filter -O1 -O2 -O3 -Os -Og,$(CFLAGS)),)
+ifeq ($(filter -fsanitize=%,$(CFLAGS)),)
+override CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+endif
+endif
+override LDFLAGS += -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack
+endif
 # fdlibm is kept as upstream wrote it; these warnings flag its style, not bugs.
 FDLIBM_CFLAGS := -Wno-dangling-else -Wno-sign-compare
 # libdeflate 1.25 as plink2 vendors it (bgen=plink2 must compress as plink2 does), built with its own flags.
-LIBDEFLATE_CFLAGS := -O2
+LIBDEFLATE_CFLAGS := -O2 -fPIC -fstack-protector-strong
+ifeq ($(UNAME_S),Linux)
+LIBDEFLATE_CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+endif
 JAVA ?= java
 JAVAC ?= javac
 PREFIX ?= /usr/local
@@ -26,7 +41,7 @@ JCOMPAT_FIXTURES := random math numbers utf8 parse parseint pqueue search
 LIBDEFLATE_OBJ := $(patsubst %.c,build/obj/%.o,$(wildcard third_party/libdeflate/lib/*.c third_party/libdeflate/lib/*/*.c))
 BEAGLE_OBJ := $(sort $(patsubst src/%.c,build/obj/%.o,$(wildcard src/*/*.c)) $(JCOMPAT_OBJ) $(LIBDEFLATE_OBJ))
 
-.PHONY: all install check-jcompat check-bgen-unit check-records check-bgen-files check-vcf-index check-tbi check-tracker check-oom check-interval check-markers check-line-reader check-block-reader check-sliding-window check-hmm-updater check-snv-perms check-piece-size java-trace clean
+.PHONY: all install check-jcompat check-bgen-unit check-records check-bgen-files check-vcf-index check-tbi check-tracker check-oom check-interval check-markers check-line-reader check-block-reader check-sliding-window check-hmm-updater check-snv-perms check-security-bounds check-ibs2-bounds check-imp-bounds check-piece-size java-trace clean
 .SECONDARY:
 .DELETE_ON_ERROR:
 all: build/beagle
@@ -160,6 +175,27 @@ build/vcf/sliding_window_test: tests/vcf/sliding_window_test.c $(filter-out buil
 
 check-snv-perms: build/vcf/snv_perms_test
 	./build/vcf/snv_perms_test
+
+check-security-bounds: build/security/bounds_test
+	./build/security/bounds_test
+
+build/security/bounds_test: tests/security/bounds_test.c $(filter-out build/obj/main/main.o,$(BEAGLE_OBJ))
+	@mkdir -p $(@D)
+	$(LINK)
+
+check-ibs2-bounds: build/phase/ibs2_bounds_test
+	./build/phase/ibs2_bounds_test
+
+build/phase/ibs2_bounds_test: tests/phase/ibs2_bounds_test.c src/phase/ibs2.c $(filter-out build/obj/main/main.o build/obj/phase/ibs2.o,$(BEAGLE_OBJ))
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out src/phase/ibs2.c,$^) -lhts $(LDLIBS)
+
+check-imp-bounds: build/imp/imp_bounds_test
+	./build/imp/imp_bounds_test
+
+build/imp/imp_bounds_test: tests/imp/imp_bounds_test.c src/imp/imp_ibs.c $(filter-out build/obj/main/main.o build/obj/imp/imp_ibs.o,$(BEAGLE_OBJ))
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out src/imp/imp_ibs.c,$^) -lhts $(LDLIBS)
 
 # The scheduling test includes the implementation to interpose unlock.
 # It links the engine without main.o, since the test defines its own main.

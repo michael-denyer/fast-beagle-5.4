@@ -132,15 +132,24 @@ static void read_header(bref3_it *it) {
     read_utf(it, &it->str);   /* the program string */
     int n_ids = read_int(it);
     if (n_ids < 0) util_exit("java.lang.NullPointerException: %s has no sample list", it->path);
+    if (n_ids == 0) {
+        util_exit("\nError      :  All samples in the bref3 file have been excluded\nBref3 file :  %s\n\n"
+                "java.lang.Throwable: All samples in the bref3 file have been excluded\n\nTerminating program.", it->path);
+    }
     if (n_ids > INT_MAX / 4) {
         /* Java reads every ID before new byte[2*nHaps] (nHaps = 2*nSamples)
          * throws on the overflowed size. */
         for (int j = 0; j < n_ids; ++j) read_utf(it, &it->str);
         util_exit("java.lang.NegativeArraySizeException: %d", (int)((unsigned)n_ids << 2));
     }
-    char **ids = util_malloc((size_t)(n_ids > 0 ? n_ids : 1) * sizeof *ids);
+    int cap = n_ids < 1024 ? n_ids : 1024;
+    char **ids = util_malloc((size_t)cap * sizeof *ids);
     for (int j = 0; j < n_ids; ++j) {
         read_utf(it, &it->str);
+        if (j == cap) {
+            cap = cap > n_ids / 2 ? n_ids : 2 * cap;
+            ids = util_realloc(ids, (size_t)cap * sizeof *ids);
+        }
         ids[j] = util_strndup(it->str.s, it->str.l);
     }
     bool *is_diploid = util_malloc((size_t)n_ids * sizeof *is_diploid);
@@ -224,7 +233,8 @@ static seq_group *read_hap_to_seq(bref3_it *it, int n_seq) {
     read_fully(it, it->bytes, 2 * (size_t)it->n_haps);
     seq_group *g = seq_group_new(it->n_haps, n_seq);
     for (int k = 0; k < it->n_haps; ++k) {
-        g->hap_to_seq[k] = it->bytes[2 * k] << 8 | it->bytes[2 * k + 1];
+        size_t off = 2 * (size_t)k;
+        g->hap_to_seq[k] = it->bytes[off] << 8 | it->bytes[off + 1];
         if (n_seq > 0 && g->hap_to_seq[k] >= n_seq) util_exit(PROGRAM ": inconsistent data in %s", it->path);
     }
     return g;
@@ -256,8 +266,16 @@ static void read_allele_record(bref3_it *it, ref_gt_rec *rec) {
         rec->hap_lists[a] = NULL;
         if (len == -1) continue;
         if (len < 0) util_exit("java.lang.NegativeArraySizeException: %d", len);
-        int *list = util_malloc((size_t)(len > 0 ? len : 1) * sizeof *list);
-        for (int c = 0; c < len; ++c) list[c] = read_int(it);
+        if (len > it->n_haps) util_exit("java.lang.IllegalArgumentException: invalid array");
+        int cap = len < 1024 ? (len > 0 ? len : 1) : 1024;
+        int *list = util_malloc((size_t)cap * sizeof *list);
+        for (int c = 0; c < len; ++c) {
+            if (c == cap) {
+                cap = cap > len / 2 ? len : 2 * cap;
+                list = util_realloc(list, (size_t)cap * sizeof *list);
+            }
+            list[c] = read_int(it);
+        }
         rec->hap_list_len[a] = len;
         rec->hap_lists[a] = list;
     }
