@@ -141,22 +141,42 @@ const char *run_outputs_work_path(const run_outputs *out, run_output_file file) 
 /* Like the BGEN cleanup, armed before starting workers. Only private files
  * may be removed on exit. Backups survive a failed rollback. The copies are
  * never freed, so a signal handler on any thread can read them once armed. */
+enum {
+    CLEANUP_NONE,
+    CLEANUP_ARMED,
+    CLEANUP_DISCARDING, /* a signal handler is removing the work files, then ends the process */
+    CLEANUP_PUBLISHING  /* a work file can hold the only copy of a new output */
+};
 static struct {
-    atomic_bool armed;
+    atomic_int state;
     char *dir, *work[RUN_OUTPUT_COUNT];
 } cleanup;
 
-/* Async-signal-safe. */
-static void discard_work(void) {
-    if (!atomic_exchange(&cleanup.armed, false)) return;
+static void remove_work(void) {
     for (int f = 0; f < RUN_OUTPUT_COUNT; ++f) {
         if (cleanup.work[f]) unlink(cleanup.work[f]);
     }
     rmdir(cleanup.dir);
 }
 
+_Noreturn static void await_discarding_handler(void) {
+    for (;;) pause();
+}
+
+static void discard_work(void) {
+    int state = atomic_load(&cleanup.state);
+    do {
+        if (state == CLEANUP_NONE) return;
+        if (state == CLEANUP_DISCARDING) await_discarding_handler();
+    } while (!atomic_compare_exchange_weak(&cleanup.state, &state, CLEANUP_NONE));
+    remove_work();
+}
+
+/* Async-signal-safe. */
 static void discard_on_signal(int sig) {
-    discard_work();
+    int state = CLEANUP_ARMED;
+    if (atomic_compare_exchange_strong(&cleanup.state, &state, CLEANUP_DISCARDING)) remove_work();
+    else if (state == CLEANUP_DISCARDING) await_discarding_handler();
     signal(sig, SIG_DFL);
     raise(sig);  /* delivered with the default action once the handler returns */
 }
@@ -169,8 +189,7 @@ static void discard_on_interrupt(void) {
     memset(&act, 0, sizeof act);
     act.sa_handler = discard_on_signal;
     sigemptyset(&act.sa_mask);
-    /* Not interrupted by another of these on its own thread. A signal on another
-     * thread can still end the process mid-cleanup, as SIGKILL would. */
+    /* Not interrupted by another of these on its own thread. */
     for (size_t j = 0; j < n; ++j) sigaddset(&act.sa_mask, signals[j]);
     for (size_t j = 0; j < n; ++j) {
         struct sigaction old;
@@ -180,7 +199,7 @@ static void discard_on_interrupt(void) {
 }
 
 static bool may_assign_group(gid_t gid) {
-    if (geteuid() == 0 || gid == getegid()) return true;
+    if (gid == getegid()) return true;
     int n = getgroups(0, NULL);
     if (n <= 0) return false;
     gid_t *groups = util_malloc((size_t)n * sizeof *groups);
@@ -227,12 +246,25 @@ void run_outputs_stage(run_outputs *out, const par *p) {
     snprintf(out->staging_dir, len, "%s.tmp.XXXXXX", p->out);
     if (!mkdtemp(out->staging_dir)) {
         if (errno != EACCES && errno != EPERM) util_exit("Error staging %s: %s", p->out, strerror(errno));
+        /* Direct writes recreate the index and create any missing output after
+         * rewriting the others. Unless the directory takes files, refuse those
+         * now, before the old files change. */
+        bool creates = p->tbi;
+        for (int f = 0; f < RUN_OUTPUT_COUNT; ++f)
+            creates |= out->paths[f] && f != RUN_OUTPUT_LOG && !out->files[f].existed;
+        if (creates) {
+            snprintf(out->staging_dir, len, "%s.tmp.XXXXXX", p->out);
+            int fd = mkstemp(out->staging_dir);
+            if (fd < 0) util_exit("Error staging %s: %s", p->out, strerror(errno));
+            close(fd);
+            unlink(out->staging_dir);
+        }
         free(out->staging_dir);
         out->staging_dir = NULL;
         return;
     }
     cleanup.dir = util_strndup(out->staging_dir, len);
-    atomic_store(&cleanup.armed, true);
+    atomic_store(&cleanup.state, CLEANUP_ARMED);
     struct stat dir;
     if (atexit(discard_work) != 0 || stat(out->staging_dir, &dir) != 0) {
         discard_work();
@@ -278,6 +310,9 @@ void run_outputs_publish(run_outputs *out) {
     }
     static const run_output_file order[] = {RUN_OUTPUT_TBI, RUN_OUTPUT_VCF, RUN_OUTPUT_BGEN,
             RUN_OUTPUT_INFO, RUN_OUTPUT_SAMPLE};
+    /* Only a signal handler takes the work files from the armed state. */
+    int armed = CLEANUP_ARMED;
+    if (!atomic_compare_exchange_strong(&cleanup.state, &armed, CLEANUP_PUBLISHING)) await_discarding_handler();
     bool saved[RUN_OUTPUT_COUNT] = {false}, installed[RUN_OUTPUT_COUNT] = {false};
     int n = (int)(sizeof order / sizeof *order);
     int f = RUN_OUTPUT_TBI;
