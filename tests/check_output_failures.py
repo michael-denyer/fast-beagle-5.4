@@ -3,9 +3,11 @@
 
 import gzip
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -31,9 +33,9 @@ INPUTS = {
 }
 
 
-def run(args):
+def run(args, *, wrapper=()):
     return subprocess.run(
-        [str(BEAGLE), "nthreads=2", "seed=-99999", *[f"{k}={v}" for k, v in args.items()]],
+        [*wrapper, str(BEAGLE), "nthreads=2", "seed=-99999", *[f"{k}={v}" for k, v in args.items()]],
         capture_output=True,
         text=True,
         timeout=30,
@@ -176,6 +178,164 @@ class OutputFailures(unittest.TestCase):
             self.assertFalse(index.exists())
             with gzip.open(root / "result.vcf.gz", "rt") as f:
                 self.assertEqual([row.split("\t")[0] for row in f if not row.startswith("#")], ["2", "2"])
+
+    def test_failed_rerun_keeps_last_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "result"
+            args = {"out": prefix, "bgen": "phased", "tbi": "true"}
+            first = run({**args, "gt": ROOT / "data/ref.vcf.gz"})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            vcf = prefix.with_suffix(".vcf.gz")
+            vcf.chmod(0o600)
+            previous = {
+                prefix.with_suffix(s): prefix.with_suffix(s).read_bytes() for s in (".vcf.gz", *OPTIONAL_SUFFIXES)
+            }
+            log = prefix.with_suffix(".log")
+            old_log = log.read_bytes()
+            refused = run({**args, "gt": vcf})
+            self.assertEqual(refused.returncode, 1, refused.stderr)
+            self.assertIn("VCF output file equals input file", refused.stderr)
+            self.assertEqual(log.read_bytes(), old_log)
+            self.assertEqual({p: p.read_bytes() for p in previous}, previous)
+
+            # A file size limit makes the staged VCF fail during compression.
+            # Ignore SIGXFSZ in the child so the writer receives a write error.
+            limit = ("bash", "-c", 'trap "" XFSZ; ulimit -f 16 || exit 2; exec "$@"', "limited")
+            broken = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix}, wrapper=limit)
+            self.assertEqual(broken.returncode, 1, broken.stderr)
+            self.assertIn(f"Error writing {vcf}", broken.stderr)
+            self.assertEqual({p: p.read_bytes() for p in previous}, previous)
+            self.assertFalse(list(Path(tmp).glob("result.tmp.*")))
+
+            failed = run({**args, "gt": ROOT / "data/target.nan.vcf.gz", "ref": ROOT / "data/ref.nan.vcf.gz", "err": 0})
+            self.assertEqual(failed.returncode, 1, failed.stderr)
+            self.assertIn("cannot encode a non-finite allele probability", failed.stderr)
+            self.assertIn(failed.stderr.strip(), log.read_text())
+            self.assertEqual({p: p.read_bytes() for p in previous}, previous)
+            self.assertFalse(list(Path(tmp).glob("result.tmp.*")))
+
+            target = Path(tmp) / "target.vcf"
+            target.write_text(VCF)
+            completed = run({**args, "gt": target})
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            for path, old in previous.items():
+                self.assertNotEqual(path.read_bytes(), old, path)
+            self.assertEqual(vcf.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(list(Path(tmp).glob("result.tmp.*")))
+
+    def test_rerun_keeps_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "result"
+            target = Path(tmp) / "target.vcf"
+            target.write_text(VCF)
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix, "bgen": "phased"})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            vcf = prefix.with_suffix(".vcf.gz")
+            others = [g for g in os.getgroups() if g != vcf.stat().st_gid]
+            if not others:
+                self.skipTest("needs membership of a second group")
+            data = [prefix.with_suffix(s) for s in (".vcf.gz", ".bgen", ".info", ".sample")]
+            for path in data:
+                os.chown(path, -1, others[0])
+            old = vcf.read_bytes()
+            rerun = run({"gt": target, "out": prefix, "bgen": "phased"})
+            self.assertEqual(rerun.returncode, 0, rerun.stderr)
+            self.assertNotEqual(vcf.read_bytes(), old)
+            self.assertEqual({p: p.stat().st_gid for p in data}, {p: others[0] for p in data})
+
+    def test_rerun_without_directory_write_access(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            prefix = out_dir / "result"
+            target = Path(tmp) / "target.vcf"
+            target.write_text(VCF)
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            vcf = prefix.with_suffix(".vcf.gz")
+            old, inode = vcf.read_bytes(), vcf.stat().st_ino
+            out_dir.chmod(0o555)
+            try:
+                rerun = run({"gt": target, "out": prefix})
+            finally:
+                out_dir.chmod(0o755)
+            self.assertEqual(rerun.returncode, 0, rerun.stderr)
+            self.assertNotEqual(vcf.read_bytes(), old)
+            self.assertEqual(vcf.stat().st_ino, inode)
+
+    def test_interrupted_rerun_removes_staged_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "result"
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix, "bgen": "phased"})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            previous = {prefix.with_suffix(s): prefix.with_suffix(s).read_bytes() for s in (".vcf.gz", ".bgen")}
+            fifo = root / "target.vcf"
+            os.mkfifo(fifo)
+            # An inherited SIG_IGN, as nohup leaves for SIGHUP, must survive staging.
+            ignore_hup = ("bash", "-c", 'trap "" HUP; exec "$@"', "ignore-hup")
+            proc = subprocess.Popen(
+                [*ignore_hup, str(BEAGLE), "nthreads=2", "seed=-99999", f"gt={fifo}", f"out={prefix}", "bgen=phased"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                with open(fifo, "w") as feed:
+                    # Several 64 KiB reads of whole 40 cM windows reach the
+                    # staged VCF. The last partial read then stalls.
+                    header = "".join(VCF.splitlines(keepends=True)[:2])
+                    record = "1\t{}\t.\tA\tC\t.\t.\t.\tGT\t0|1\t1|0\t0|0\n"
+                    feed.write(header + "".join(record.format(100 + 100000 * j) for j in range(5000)))
+                    feed.flush()
+                    deadline = time.monotonic() + 20
+                    while not list(root.glob("result.tmp.*/new.vcf.gz")):
+                        self.assertIsNone(proc.poll(), "exited before writing the staged VCF")
+                        self.assertLess(time.monotonic(), deadline, "staged VCF never appeared")
+                        time.sleep(0.05)
+                    proc.send_signal(signal.SIGHUP)
+                    time.sleep(0.3)
+                    self.assertIsNone(proc.poll(), "an ignored SIGHUP ended the run")
+                    proc.send_signal(signal.SIGTERM)
+                    self.assertEqual(proc.wait(timeout=20), -signal.SIGTERM)
+            finally:
+                proc.kill()
+                proc.wait()
+            self.assertFalse(list(root.glob("result.tmp.*")))
+            self.assertEqual({p: p.read_bytes() for p in previous}, previous)
+
+    def test_late_sample_open_failure_preserves_previous_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "result"
+            sample = prefix.with_suffix(".sample")
+            sample.mkdir()
+            previous = {prefix.with_suffix(s): s.encode() for s in (".vcf.gz", ".vcf.gz.tbi", ".bgen", ".info")}
+            for path, data in previous.items():
+                path.write_bytes(data)
+            proc = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix, "bgen": "phased", "tbi": "true"})
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(proc.stderr.strip(), f"Error opening {sample}")
+            self.assertTrue(sample.is_dir())
+            self.assertEqual({p: p.read_bytes() for p in previous}, previous)
+            self.assertFalse(list(Path(tmp).glob("result.tmp.*")))
+
+    def test_supplied_then_estimated_phase_with_and_without_trace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target.vcf"
+            target.write_text(
+                VCF + "".join("2" + row[1:].replace("|", "/") for row in VCF.splitlines(True) if row[0] == "1")
+            )
+            outputs = []
+            for name, options in (("plain", {}), ("traced", {"trace": root})):
+                proc = run({"gt": target, "out": root / name, **options})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("Window 2 [", proc.stdout)
+                with gzip.open(root / f"{name}.vcf.gz", "rt") as f:
+                    outputs.append([line for line in f if not line.startswith("##")])
+            self.assertEqual(outputs[0], outputs[1])
+            self.assertEqual(sum(s.startswith("pd\t") for s in (root / "T3b1.txt").read_text().splitlines()), 2)
 
     def test_reserved_plink_sample(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -337,6 +497,28 @@ class OutputFailures(unittest.TestCase):
                     self.assertFalse(Path(str(prefix) + ".info").exists())
                     self.assertEqual(sample.read_text(), "untouched sample\n")
 
+    def test_late_reference_read_error(self):
+        # The first two chromosomes fit in the first reference block. An
+        # unreadable trailer in a later block must wait for its consumer.
+        header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+
+        def record(chrom, pos):
+            return f"{chrom}\t{pos}\t.\tA\tC\t.\t.\t.\tGT\t0|1\t1|0\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gt, ref = root / "target.vcf", root / "ref.vcf.gz"
+            prefix = root / "result"
+            first = header + record(1, 100) + record(2, 100) + record(2, 200)
+            gt.write_text(first)
+            data = first + "".join(record(3, pos) for pos in range(100, 310100, 100))
+            ref.write_bytes(gzip.compress(data.encode())[:-8])
+            proc = run({"gt": gt, "ref": ref, "out": prefix, "bgen": "phased", "tbi": "true"})
+            error = "java.lang.IllegalArgumentException: Window has only one position: CHROM=1 POS=100"
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(proc.stderr.strip().splitlines()[-1], error)
+            self.assertEqual(prefix.with_suffix(".log").read_text().splitlines()[-1], error)
+
     def test_nonfinite_phased_probabilities(self):
         with tempfile.TemporaryDirectory() as tmp:
             prefix = Path(tmp) / "result"
@@ -361,14 +543,18 @@ class OutputFailures(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = root / "target.vcf"
-            target.write_text(VCF)
             prefix = root / "result"
             Path(str(prefix) + ".log").symlink_to("/dev/full")
-            proc = run({"gt": target, "out": prefix, "bgen": "phased", "tbi": "true"})
-            self.assertEqual(proc.returncode, 1, proc.stderr)
-            self.assertEqual(proc.stderr.strip(), f"Error writing {prefix}.log")
-            for suffix in (".bgen", ".info", ".sample", ".vcf.gz", ".vcf.gz.tbi"):
-                self.assertGreater(Path(str(prefix) + suffix).stat().st_size, 0, suffix)
+            for chrom in ("1", "2"):
+                target.write_text(VCF.replace("\n1\t", f"\n{chrom}\t"))
+                proc = run({"gt": target, "out": prefix, "bgen": "phased", "tbi": "true"})
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(proc.stderr.strip(), f"Error writing {prefix}.log")
+                for suffix in (".vcf.gz", *OPTIONAL_SUFFIXES):
+                    self.assertGreater(prefix.with_suffix(suffix).stat().st_size, 0, suffix)
+                with gzip.open(prefix.with_suffix(".vcf.gz"), "rt") as f:
+                    self.assertEqual([row.split("\t")[0] for row in f if not row.startswith("#")], [chrom, chrom])
+                self.assertFalse(list(root.glob("result.tmp.*")))
 
 
 if __name__ == "__main__":
