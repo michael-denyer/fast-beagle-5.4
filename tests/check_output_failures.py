@@ -456,7 +456,7 @@ class OutputFailures(unittest.TestCase):
             )
             try:
                 # util_exit prints before exit() runs the cleanup, whose first unlink sleeps.
-                self.assertIn("does not contain 8 tabs", proc.stderr.readline())
+                self.assertIn("does not contain at least 8 tab-delimited fields", proc.stderr.readline())
                 proc.send_signal(signal.SIGTERM)
                 self.assertIn(proc.wait(timeout=20), (1, -signal.SIGTERM))
             finally:
