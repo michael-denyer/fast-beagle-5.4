@@ -4,6 +4,8 @@ UNAME_S := $(shell uname -s)
 # Part of correctness, not tuning: see the plan's Architecture section.
 override CFLAGS += -std=c11 -Wall -Wextra -Werror -Wformat -Wformat-security -Wvla -fstack-protector-strong -ffp-contract=off -fno-fast-math -fwrapv -Isrc -Ithird_party/libdeflate
 ifeq ($(UNAME_S),Linux)
+override CFLAGS += -fPIE
+override LDFLAGS += -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack
 LAST_OPT := $(lastword $(filter -O -O%,$(CFLAGS)))
 ifneq ($(filter -O -O1 -O2 -O3 -Os -Oz -Og -Ofast,$(LAST_OPT)),)
 ifeq ($(filter -fsanitize=% -D_FORTIFY_SOURCE%,$(CFLAGS)),)
@@ -17,6 +19,9 @@ override CFLAGS += -fopenmp-simd
 FDLIBM_CFLAGS := -Wno-dangling-else -Wno-sign-compare
 # libdeflate 1.25 as plink2 vendors it (bgen=plink2 must compress as plink2 does), built with its own flags.
 LIBDEFLATE_CFLAGS := -O2 -fPIC -fstack-protector-strong
+ifeq ($(UNAME_S),Linux)
+LIBDEFLATE_CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+endif
 JAVA ?= java
 JAVAC ?= javac
 PREFIX ?= /usr/local
