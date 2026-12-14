@@ -106,7 +106,9 @@ jobs:
             group: java-source
           - runner: ubuntu-24.04
             group: tsan
-    runs-on: ${{ matrix.runner }}
+    # The repository variable MACOS_RUNNER, a JSON runs-on value, moves the
+    # macOS jobs off macos-latest when GitHub's macOS runners are short.
+    runs-on: ${{ matrix.runner == 'macos-latest' && vars.MACOS_RUNNER != '' && fromJSON(vars.MACOS_RUNNER) || matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
