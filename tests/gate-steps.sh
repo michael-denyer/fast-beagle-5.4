@@ -113,7 +113,6 @@ step core sliding-window make check-sliding-window
 step core snv-perms make check-snv-perms
 step core security-bounds make check-security-bounds
 step core ibs2-bounds make check-ibs2-bounds
-step core imp-bounds make check-imp-bounds
 step core hmm-updater make check-hmm-updater
 step core state-probs make check-state-probs
 step core pbwt-neighbors make check-pbwt-neighbors

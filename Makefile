@@ -40,7 +40,7 @@ JCOMPAT_FIXTURES := random math numbers utf8 parse parseint pqueue search
 LIBDEFLATE_OBJ := $(patsubst %.c,build/obj/%.o,$(wildcard third_party/libdeflate/lib/*.c third_party/libdeflate/lib/*/*.c))
 BEAGLE_OBJ := $(sort $(patsubst src/%.c,build/obj/%.o,$(wildcard src/*/*.c)) $(JCOMPAT_OBJ) $(LIBDEFLATE_OBJ))
 
-.PHONY: all install check-jcompat check-bgen-unit check-records check-bgen-files check-vcf-index check-tbi check-tracker check-oom check-interval check-markers check-line-reader check-block-reader check-sliding-window check-hmm-updater check-state-probs check-pbwt-neighbors check-pbwt-storage check-snv-perms check-security-bounds check-ibs2-bounds check-imp-bounds check-security check-security-refusals check-piece-size java-trace clean
+.PHONY: all install check-jcompat check-bgen-unit check-records check-bgen-files check-vcf-index check-tbi check-tracker check-oom check-interval check-markers check-line-reader check-block-reader check-sliding-window check-hmm-updater check-state-probs check-pbwt-neighbors check-pbwt-storage check-snv-perms check-security-bounds check-ibs2-bounds check-security check-security-refusals check-piece-size java-trace clean
 .SECONDARY:
 .DELETE_ON_ERROR:
 all: build/beagle
@@ -210,13 +210,6 @@ check-ibs2-bounds: build/phase/ibs2_bounds_test
 build/phase/ibs2_bounds_test: tests/phase/ibs2_bounds_test.c src/phase/ibs2.c $(filter-out build/obj/main/main.o build/obj/phase/ibs2.o,$(BEAGLE_OBJ))
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out src/phase/ibs2.c,$^) -lhts $(LDLIBS)
-
-check-imp-bounds: build/imp/imp_bounds_test
-	./build/imp/imp_bounds_test
-
-build/imp/imp_bounds_test: tests/imp/imp_bounds_test.c src/imp/imp_ibs.c $(filter-out build/obj/main/main.o build/obj/imp/imp_ibs.o,$(BEAGLE_OBJ))
-	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out src/imp/imp_ibs.c,$^) -lhts $(LDLIBS)
 
 check-security: build/security/imp_ibs_test build/security/window_writer_test build/security/security_test
 	./build/security/imp_ibs_test

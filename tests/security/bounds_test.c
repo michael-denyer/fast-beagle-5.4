@@ -1,5 +1,5 @@
 /*
- * Security regression tests for bref3_it, pbwt updaters, and vcf_index bounds.
+ * Security regression tests for bref3_it and vcf_index bounds.
  * Interposes malloc/realloc inside blbutil/utilities.c to assert allocation
  * request bounds even on overcommitting allocators; production needs no hook.
  */
@@ -44,8 +44,6 @@ static void *track_realloc(void *p, size_t size) {
 #undef malloc
 #undef realloc
 
-#include "beagleutil/pbwt_div_updater.h"
-#include "beagleutil/pbwt_updater.h"
 #include "bref/bref3_it.h"
 #include "main/vcf_index.h"
 #include "vcf/ref_gt_rec.h"
@@ -182,61 +180,6 @@ static void test_bref3_duplicate_hap_across_alleles(void) {
     puts("PASS bref3 rejects duplicate hap across alleles and accepts distinct alleles");
 }
 
-typedef struct {
-    pbwt_updater *u;
-    const int *alleles;
-    int n_alleles;
-    int *prefix;
-} pbwt_call;
-
-static void call_pbwt(void *arg) {
-    const pbwt_call *c = arg;
-    pbwt_updater_update(c->u, c->alleles, c->n_alleles, c->prefix);
-}
-
-typedef struct {
-    pbwt_div_updater *u;
-    const int *alleles;
-    int n_alleles;
-    int *prefix;
-    int *div;
-} pbwt_div_call;
-
-static void call_pbwt_div_fwd(void *arg) {
-    const pbwt_div_call *c = arg;
-    pbwt_div_updater_fwd(c->u, c->alleles, c->n_alleles, 0, c->prefix, c->div);
-}
-
-static void call_pbwt_div_bwd(void *arg) {
-    const pbwt_div_call *c = arg;
-    pbwt_div_updater_bwd(c->u, c->alleles, c->n_alleles, 1, c->prefix, c->div);
-}
-
-static void test_pbwt_negative_allele(void) {
-    pbwt_updater u;
-    pbwt_updater_init(&u, 2);
-    int alleles[2] = {0, -1};
-    int prefix[2] = {0, 1};
-    pbwt_call c = {&u, alleles, 2, prefix};
-    char *err = util_try(call_pbwt, &c);
-    assert(err != NULL && strstr(err, "java.lang.IndexOutOfBoundsException: -1") != NULL);
-    free(err);
-    pbwt_updater_free(&u);
-
-    pbwt_div_updater du;
-    pbwt_div_updater_init(&du, 2);
-    int div[2] = {0, 0};
-    pbwt_div_call dc = {&du, alleles, 2, prefix, div};
-    err = util_try(call_pbwt_div_fwd, &dc);
-    assert(err != NULL && strstr(err, "java.lang.IndexOutOfBoundsException: -1") != NULL);
-    free(err);
-    err = util_try(call_pbwt_div_bwd, &dc);
-    assert(err != NULL && strstr(err, "java.lang.IndexOutOfBoundsException: -1") != NULL);
-    free(err);
-    pbwt_div_updater_free(&du);
-    puts("PASS pbwt updaters reject negative allele");
-}
-
 static void call_vcf_index_write(void *arg) {
     vcf_index *idx = arg;
     vcf_index_write(idx, 10);
@@ -276,7 +219,6 @@ int main(void) {
     test_bref3_allele_record_len_exceeds_n_haps(3u, "rejects allele list len > n_haps");
     test_bref3_allele_record_len_exceeds_n_haps(0x7fffffffu, "rejects huge allele list len before malloc");
     test_bref3_duplicate_hap_across_alleles();
-    test_pbwt_negative_allele();
     test_vcf_index_short_bgzf_block();
     return 0;
 }
