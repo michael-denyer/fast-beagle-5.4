@@ -36,6 +36,10 @@ def main():
         manifest.unlink(missing_ok=True)
         prepare = ["bash", "-c", "ROOT=$PWD; source tests/cases.sh"]
 
+        tla = str(ROOT / "tests/check-tla.sh")
+        assert run(root, [tla, "BlockReader Nope"], ok=False).stdout == "FAIL unknown spec BlockReader Nope\n"
+        print("PASS model check stops for an unknown spec")
+
         # A cache made by an older recipe has the old sentinel but no new inputs.
         missing = root / "data/test.common.vcf.gz"
         missing.unlink()
@@ -71,9 +75,6 @@ def main():
         assert not manifest.exists()
         assert "FAIL java cannot run" in failed and "FAIL fixtures" in failed, failed
         print("PASS failed preparation stops runner and invalidates manifest")
-        tla = str(ROOT / "tests/check-tla.sh")
-        assert run(root, [tla, "BlockReader Nope"], env=env, ok=False).stdout == "FAIL unknown spec BlockReader Nope\n"
-        print("PASS model check stops for an unknown spec")
         run(root, prepare)
         print("PASS interrupted fixture generation recovers")
 
