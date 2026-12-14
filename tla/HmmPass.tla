@@ -21,6 +21,7 @@
 (* forward pass reads them from. Each step is one bwd_step with            *)
 (* bwd_end_step, one fwd_step with fwd_end_step, or a sample's begin or    *)
 (* end.                                                                    *)
+(* Source read at e836824.                                                 *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets, TLC
 

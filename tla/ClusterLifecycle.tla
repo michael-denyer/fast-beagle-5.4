@@ -17,6 +17,7 @@
 (* is the environment's choice (HmmPass checks the threshold). Each step   *)
 (* is one pass of a set_clusters, set_unph_clusters or set_has_missing     *)
 (* loop, or one update_phase.                                              *)
+(* Source read at e836824.                                                 *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 

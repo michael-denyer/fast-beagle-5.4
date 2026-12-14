@@ -32,7 +32,7 @@ None == "none"
 
 VARIABLES
     proc,       \* "running", "exiting" (inside exit()), "exit1" or "exit0"
-    exiting,    \* the atomic_flag in util_exit
+    exiting,    \* the atomic_bool in util_exit
     pc,         \* per thread: "run", "wait" (on the mutex), "paused", "exit" or "done"
     inTry,      \* per thread: inside a util_try frame
     owner,      \* the thread holding the chrom_ids mutex, or None

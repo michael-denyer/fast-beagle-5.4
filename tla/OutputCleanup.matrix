@@ -63,7 +63,7 @@ run witness-rollback-backup | N=2 Existed={2} WriteIndex=FALSE Others={r1} Other
 run witness-interrupts | N=2 Existed={2} WriteIndex=FALSE Others={r1} OthersExit=FALSE Signals=1 ErrorBeforePub=FALSE RenameFails=FALSE RestoreFails=FALSE Start="publish"
 run witness-clean-exit | N=2 Existed={2} WriteIndex=FALSE Others={r1} OthersExit=FALSE Signals=0 ErrorBeforePub=FALSE RenameFails=FALSE RestoreFails=FALSE Start="publish"
 
-# Property 1, docs/usage.md:73: an error before publication leaves the old files in place.
+# Property 1, docs/usage.md:76: an error before publication leaves the old files in place.
 spec OutputCleanup.tla
 check INVARIANTS ErrorKeepsOld
 run keepsold error+signal write | N=2 Existed={1,2} WriteIndex=TRUE Others={r1} OthersExit=FALSE Signals=1 ErrorBeforePub=TRUE RenameFails=FALSE RestoreFails=FALSE Start="write"
@@ -72,7 +72,7 @@ run keepsold error stage n=3 | N=3 Existed={1,2,3} WriteIndex=TRUE Others={r1} O
 # guards util_exiting at :363: an exit on another thread just before the claim stops publication.
 run keepsold exit publish | N=2 Existed={1,2} WriteIndex=TRUE Others={r1} OthersExit=TRUE Signals=0 ErrorBeforePub=FALSE RenameFails=FALSE RestoreFails=FALSE Start="publish"
 
-# Property 2, docs/usage.md:75: a signal before publication removes the private directory and leaves the old files.
+# Property 2, docs/usage.md:78: a signal before publication removes the private directory and leaves the old files.
 spec OutputCleanup.tla
 check INVARIANTS SignalCleans
 run cleans-pass signals=2 publish | N=2 Existed={1,2} WriteIndex=TRUE Others={r1} OthersExit=FALSE Signals=2 ErrorBeforePub=FALSE RenameFails=FALSE RestoreFails=FALSE Start="publish"
@@ -86,7 +86,7 @@ run cleans signal+error publish | N=2 Existed={2} WriteIndex=FALSE Others={} Oth
 # guards the same with exit() on another thread.
 run cleans signal+exit publish | N=2 Existed={2} WriteIndex=FALSE Others={r1} OthersExit=TRUE Signals=1 ErrorBeforePub=FALSE RenameFails=FALSE RestoreFails=FALSE Start="publish"
 
-# Property 3, docs/usage.md:75: an interrupted publication leaves the new files it had not installed and the old files it set aside.
+# Property 3, docs/usage.md:78: an interrupted publication leaves the new files it had not installed and the old files it set aside.
 spec OutputCleanup.tla
 check INVARIANTS InterruptKeeps
 run keeps-pass signal publish | N=2 Existed={1,2} WriteIndex=TRUE Others={r1} OthersExit=FALSE Signals=1 ErrorBeforePub=FALSE RenameFails=FALSE RestoreFails=FALSE Start="publish"
@@ -94,7 +94,7 @@ run keeps-pass signals=2+rename n=3 | N=3 Existed={1,2,3} WriteIndex=TRUE Others
 # guards exit() leaving PUBLISHING: an exit on another thread, then a signal, during publication.
 run keeps signal+exit publish | N=2 Existed={2} WriteIndex=FALSE Others={r1} OthersExit=TRUE Signals=1 ErrorBeforePub=FALSE RenameFails=FALSE RestoreFails=FALSE Start="publish"
 
-# docs/usage.md:73: a failed restoration keeps the new files beside the backups.
+# docs/usage.md:76: a failed restoration keeps the new files beside the backups.
 spec OutputCleanup.tla
 check INVARIANTS NewNotLost
 run notlost-pass signals=2 publish | N=2 Existed={1,2} WriteIndex=TRUE Others={r1} OthersExit=FALSE Signals=2 ErrorBeforePub=FALSE RenameFails=FALSE RestoreFails=FALSE Start="publish"

@@ -27,20 +27,20 @@
      first.
    - src/bgen/bgen_files.c: remove_partial, registered at main.c:152 after
      discard_work, so exit() runs it first. It removes the BGEN work files
-     unless bgen_files_complete (bgen_writer.c:722) ran, and afterwards
+     unless bgen_files_complete (bgen_writer.c:724) ran, and afterwards
      bgen_files_open refuses.
    - src/main/main.c:141-184: stage :151, the reader threads start in
      sliding_window_open :153, window_writer_open :154 creates the BGEN and
-     VCF work files (window_writer.c:265-268), window_writer_close :177
-     writes the index (:507) then completes BGEN (:508), publish :178,
+     VCF work files (window_writer.c:258-261), window_writer_close :177
+     writes the index (:503) then completes BGEN (:504), publish :178,
      sliding_window_close :180 joins the reader threads, return 0 :183.
    - Which threads can exit during publication: src/vcf/sliding_window.c
-     (the reader is parked in hand_over, :391-400, once it handed over the
+     (the reader is parked in hand_over, :376-385, once it handed over the
      last window), src/vcf/block_reader.c, src/blbutil/parallel.c:40-58,
      src/blbutil/line_reader.c:108,128, src/beagleutil/chrom_ids.c:23-30.
 
    Threads. Main, and Others: the threads that live from main.c:153 to the
-   join at :180, and htslib's BGZF threads (window_writer.c:270,
+   join at :180, and htslib's BGZF threads (window_writer.c:263,
    line_reader.c:73), which only host handlers. The sliding-window reader
    cannot exit once parked. The
    block-reader threads of a reference VCF keep reading ahead when the
@@ -120,7 +120,7 @@ ASSUME /\ N \in {2, 3}
 
 HasNew(f) == f > 1 \/ WriteIndex
 Bgen == {f \in Files : f = 3}
-\* Work files in the order main creates them: window_writer.c:265, :268, :507.
+\* Work files in the order main creates them: window_writer.c:258, :261, :503.
 Creates == (IF N = 3 THEN <<3>> ELSE <<>>) \o <<2>> \o (IF WriteIndex THEN <<1>> ELSE <<>>)
 \* remove_work's order, the suffixes order of run_outputs.c:24-26.
 Unlinks == <<2>> \o (IF N = 3 THEN <<3>> ELSE <<>>) \o <<1>>
@@ -365,7 +365,7 @@ MainCreateFails ==
     /\ UtilExit(Main)
     /\ UNCHANGED <<state, proc, handlers, pending, finished, disk, seen, hpc, ri, rp, records, mphase>>
 
-\* bgen_files_complete (bgen_writer.c:722) in window_writer_close.
+\* bgen_files_complete (bgen_writer.c:724) in window_writer_close.
 MainComplete ==
     /\ Live(Main) /\ pc[Main] = "close"
     /\ finished' = TRUE
@@ -608,21 +608,21 @@ OneCleanup ==
     /\ \A t, u \in Threads : HRemoving(t) /\ HRemoving(u) => t = u
     /\ ~((\E t \in Threads : Removing(t)) /\ (\E t \in Threads : HRemoving(t)))
 
-\* docs/usage.md:73 "An error before publication leaves the old files in place."
+\* docs/usage.md:76 "An error before publication leaves the old files in place."
 ErrorKeepsOld == Ended /\ errEarly => OldInPlace
 
-\* docs/usage.md:75 "SIGHUP, SIGINT or SIGTERM before publication removes the
+\* docs/usage.md:78 "SIGHUP, SIGINT or SIGTERM before publication removes the
 \* private directory and leaves the old files in place."
 SignalCleans == proc = "signal" /\ mphase \in {"stage", "pre"} => ~dir /\ OldInPlace
 
-\* docs/usage.md:75 "An interrupted publication leaves the new files it had not
+\* docs/usage.md:78 "An interrupted publication leaves the new files it had not
 \* installed and the old files it had set aside in that directory."
 InterruptKeeps ==
     proc = "signal" /\ mphase = "pub" =>
         \A f \in Files : /\ HasNew(f) /\ f \notin installed => newLoc[f] = "work"
                          /\ f \in saved => oldLoc[f] \in {"backup", "dest"}
 
-\* docs/usage.md:73 "A failed restoration ... keeps the new files it had not
+\* docs/usage.md:76 "A failed restoration ... keeps the new files it had not
 \* installed beside it": a new output is never gone while its old file sits in
 \* a backup.
 NewNotLost == Ended => \A f \in Files : HasNew(f) /\ oldLoc[f] = "backup" => newLoc[f] \in {"work", "dest"}
@@ -646,7 +646,7 @@ SuccessPublishes ==
                       /\ \A f \in Files : HasNew(f) => newLoc[f] = "dest"
                       /\ \A f \in Files : oldLoc[f] \in {"absent", "gone"}
 
-\* docs/usage.md:73 "If a rename fails it attempts to restore the old files":
+\* docs/usage.md:76 "If a rename fails it attempts to restore the old files":
 \* with every restoration done, each destination holds what it held before.
 RollbackRestores ==
     Ended /\ mphase = "failed" /\ restoreFailed = {} =>
