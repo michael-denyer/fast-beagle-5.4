@@ -64,20 +64,22 @@ void pbwt_ibs_data_init(pbwt_ibs_data *d, const phase_data *pd, int n_steps) {
 }
 
 static void advance(pbwt_batch *b, int j) {
-    if (b->bwd) pbwt_div_updater_bwd(&b->u, b->cs->hap_to_seq[j], b->cs->n_seq[j], j, b->a, b->d);
-    else pbwt_div_updater_fwd(&b->u, b->cs->hap_to_seq[j], b->cs->n_seq[j], j, b->a, b->d);
+    step_view row = coded_steps_at(b->cs, j, b->seq);
+    if (b->bwd) pbwt_div_updater_bwd(&b->u, row.ids, row.n_seq, j, b->a, b->d);
+    else pbwt_div_updater_fwd(&b->u, row.ids, row.n_seq, j, b->a, b->d);
 }
 
 /* The batch and buffer bounds are PbwtIbsData.startStep, endStep,
  * bufferStartStep and bufferEndStep. */
 void pbwt_batch_init(pbwt_batch *b, const pbwt_ibs_data *data, const coded_steps *cs, int batch, bool bwd) {
-    int n = cs->n_haps;
+    int n = cs->snapshot->n_haps;
     int start = batch * data->steps_per_batch;
     int end = min_int((batch + 1) * data->steps_per_batch, data->n_steps);
     b->cs = cs;
     b->bwd = bwd;
     b->a = util_malloc((size_t)n * sizeof *b->a);
     b->d = util_malloc(((size_t)n + 1) * sizeof *b->d);
+    b->seq = util_malloc((size_t)n * sizeof *b->seq);
     pbwt_div_updater_init(&b->u, n);
     for (int h = 0; h < n; ++h) b->a[h] = h;
     if (bwd) {
@@ -105,6 +107,7 @@ bool pbwt_batch_next(pbwt_batch *b) {
 
 void pbwt_batch_free(pbwt_batch *b) {
     pbwt_div_updater_free(&b->u);
+    free(b->seq);
     free(b->d);
     free(b->a);
 }

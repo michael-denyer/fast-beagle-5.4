@@ -36,7 +36,7 @@ static void init_tables(void) {
     }
 }
 
-/* (int) Math.rint(100 * x) as a table index. */
+/* (int) Math.rint(100 * x) as a table index, clamped to [0, 200]. */
 static const char *ds(float x) {
     int i = jnum_d2i(rint((double)(100 * x)));
     if (i < 0) i = 0;
@@ -44,11 +44,12 @@ static const char *ds(float x) {
     return ds_vals[i];
 }
 
-typedef struct {
-    int a1, a2;
-    const char *ds;
-    const float *p1, *p2;
-} out_call;
+static const char *r2_str(float x) {
+    int i = jnum_d2i(rint((double)(100 * x)));
+    if (i < 0) i = 0;
+    else if (i > 100) i = 100;
+    return r2_vals[i];
+}
 
 static void scale(float *fa, int n) {
     float sum = 0.0f;
@@ -76,14 +77,15 @@ static void put_sep(kstring_t *s, int first) {
 /* ImputedRecBuilder.addSampleData for a diploid sample: returns what its
  * fields printed, with a1 and a2 scaled to sum to 1 unless they were
  * certain. */
-static out_call add_diploid(out_rec *rb, float *a1, float *a2, bool ap, bool gp, const kstring_t *hom_ref) {
+static void add_diploid(out_rec *rb, float *a1, float *a2, bool ap, bool gp, const kstring_t *hom_ref) {
     int n = rb->n_alleles;
     kstring_t *s = &rb->fields;
     rb->hap_cnt += 2;
     if (trace_on()) rb->digest = fold_probs(fold_probs(rb->digest, a1, n), a2, n);
     if (a1[0] == 1.0f && a2[0] == 1.0f && n < 5) {
         kputs(hom_ref[n].s, s);
-        return (out_call){0, 0, n > 1 ? ds_vals[0] : NULL, NULL, NULL};
+        if (rb->bgen) bgen_rec_set_gt(rb->bgen, rb->n_samples, 0, 0, n > 1 ? ds_vals[0] : NULL);
+        return;
     }
     scale(a1, n);
     scale(a2, n);
@@ -123,10 +125,10 @@ static out_call add_diploid(out_rec *rb, float *a1, float *a2, bool ap, bool gp,
             }
         }
     }
-    return (out_call){allele1, allele2, ds1, a1, a2};
+    if (rb->bgen) bgen_rec_set_probs(rb->bgen, rb->n_samples, allele1, allele2, ds1, a1, a2);
 }
 
-static out_call add_haploid(out_rec *rb, float *a1, bool ap) {
+static void add_haploid(out_rec *rb, float *a1, bool ap) {
     int n = rb->n_alleles;
     kstring_t *s = &rb->fields;
     ++rb->hap_cnt;
@@ -152,7 +154,7 @@ static out_call add_haploid(out_rec *rb, float *a1, bool ap) {
             kputs(ds(a1[a]), s);
         }
     }
-    return (out_call){allele1, 0, ds1, a1, NULL};
+    if (rb->bgen) bgen_rec_set_probs(rb->bgen, rb->n_samples, allele1, 0, ds1, a1, NULL);
 }
 
 static float r2(const out_rec *rb, int allele, int n_input_targ_haps) {
@@ -188,10 +190,7 @@ static void put_info(const out_rec *rb, bool is_imputed, int n_input_targ_haps, 
     char buf[32];
     for (int a = 1; a < rb->n_alleles; ++a) {
         kputs(a == 1 ? "DR2=" : ",", l);
-        int i = jnum_d2i(rint((double)(100 * r2(rb, a, n_input_targ_haps))));
-        if (i < 0) i = 0;
-        else if (i > 100) i = 100;
-        kputs(r2_vals[i], l);
+        kputs(r2_str(r2(rb, a, n_input_targ_haps)), l);
     }
     for (int a = 1; a < rb->n_alleles; ++a) {
         kputs(a == 1 ? ";AF=" : ",", l);
@@ -235,11 +234,6 @@ static void hom_ref_fields(kstring_t *fields, bool ap, bool gp) {
         }
     }
 }
-
-/* One thread's working buffers for encode. */
-typedef struct {
-    bgen_scratch *scratch;   /* NULL without bgen= */
-} out_worker;
 
 /* Writes ww->line followed by a newline and empties it. */
 static void write_line(window_writer *ww) {
@@ -308,7 +302,8 @@ void window_writer_open(window_writer *ww, const par *p, const run_outputs *out,
         kputs(s->ids[j], l);
     }
     write_line(ww);
-    ww->index = p->tbi ? vcf_index_new(ww->path, run_outputs_path(out, RUN_OUTPUT_TBI), ww->n_written) : NULL;
+    ww->index = p->tbi ? vcf_index_new(run_outputs_work_path(out, RUN_OUTPUT_VCF),
+            run_outputs_work_path(out, RUN_OUTPUT_TBI), ww->n_written) : NULL;
 }
 
 void window_writer_begin_window(window_writer *ww, const window *w) {
@@ -356,13 +351,6 @@ static void rec_free(out_rec *r) {
     *r = (out_rec){0};
 }
 
-/* Capture before the producer reuses its probability buffers. PLINK2 keeps
- * the printed DS string; phased BGEN quantises the scaled probabilities. */
-static void capture_call(out_rec *r, out_call c) {
-    if (r->bgen != NULL) bgen_rec_set_call(r->bgen, r->n_samples, c.a1, c.a2, c.ds, c.p1, c.p2);
-    ++r->n_samples;
-}
-
 void window_writer_rec_gt(out_rec *r, int a1, int a2) {
     kputc('\t', &r->fields);
     kputw(a1, &r->fields);
@@ -372,35 +360,24 @@ void window_writer_rec_gt(out_rec *r, int a1, int a2) {
         kputc('|', &r->fields);
         kputw(a2, &r->fields);
     }
-    capture_call(r, (out_call){a1, a2, NULL, NULL, NULL});
+    if (r->bgen) bgen_rec_set_gt(r->bgen, r->n_samples, a1, a2, NULL);
+    ++r->n_samples;
 }
 
 void window_writer_rec_probs(out_rec *r, float *p1, float *p2) {
     const window_writer *ww = r->writer;
-    out_call c = ww->samples->is_diploid[r->n_samples]
-        ? add_diploid(r, p1, p2, ww->ap, ww->gp, ww->hom_ref)
-        : add_haploid(r, p1, ww->ap);
-    capture_call(r, c);
-}
-
-static out_worker *worker_new(const window_writer *ww) {
-    out_worker *wk = util_malloc(sizeof *wk);
-    wk->scratch = ww->bgen != NULL ? bgen_scratch_new(ww->bgen) : NULL;
-    return wk;
-}
-
-static void worker_free(out_worker *wk) {
-    if (wk->scratch != NULL) bgen_scratch_free(wk->scratch);
-    free(wk);
+    if (ww->samples->is_diploid[r->n_samples]) add_diploid(r, p1, p2, ww->ap, ww->gp, ww->hom_ref);
+    else add_haploid(r, p1, ww->ap);
+    ++r->n_samples;
 }
 
 /* Completes INFO, checks the sample count and encodes BGEN on any thread,
  * once every sample has been added. */
-static void encode(out_worker *wk, out_rec *r) {
+static void encode(bgen_scratch *scratch, out_rec *r) {
     if (r->n_samples != r->writer->samples->n || r->hap_cnt != r->writer->n_haps)
         util_exit("java.lang.IllegalStateException: inconsistent data");
     if (r->kind != OUT_PHASED) put_info(r, r->kind == OUT_IMPUTED, r->writer->n_haps, &r->info);
-    if (r->bgen != NULL) bgen_writer_encode(r->writer->bgen, wk->scratch, (span){r->info.s, (int)r->info.l}, r->bgen);
+    if (r->bgen != NULL) bgen_writer_encode(r->writer->bgen, scratch, (span){r->info.s, (int)r->info.l}, r->bgen);
 }
 
 /* Marker.toString, then the record's fields, to every output. */
@@ -442,7 +419,7 @@ typedef struct {
 
 typedef struct {
     const out_pipeline *pl;
-    out_worker *wk;
+    bgen_scratch *scratch;
 } pipeline_worker;
 
 static void pipeline_build(void *worker, int item) {
@@ -451,7 +428,7 @@ static void pipeline_build(void *worker, int item) {
     int slot = item % pl->window;
     out_rec *recs = &pl->recs[(size_t)slot * (size_t)pl->max_recs];
     int n = pl->build(pl->ctx, item, recs);
-    for (int j = 0; j < n; ++j) encode(pw->wk, &recs[j]);
+    for (int j = 0; j < n; ++j) encode(pw->scratch, &recs[j]);
     pl->counts[slot] = n;
 }
 
@@ -467,17 +444,20 @@ static void pipeline_put(void *ctx, int item) {
 
 void window_writer_print_records(window_writer *ww, int n_items, int max_recs, out_build_fn build, out_trace_fn trace,
         const void *ctx) {
-    int n_threads = ww->nthreads;
-    int window = SLOTS_PER_THREAD * n_threads;
+    if (n_items == 0) return;
+    int n_threads = parallel_threads(ww->nthreads, n_items);
+    int window = n_threads > n_items / SLOTS_PER_THREAD ? n_items : SLOTS_PER_THREAD * n_threads;
     size_t n_recs = (size_t)window * (size_t)max_recs;
     out_rec *recs = util_malloc(n_recs * sizeof *recs);
     for (size_t j = 0; j < n_recs; ++j) recs[j] = (out_rec){0};
     int *counts = util_malloc((size_t)window * sizeof *counts);
     out_pipeline pl = {ww, window, max_recs, recs, counts, build, trace, ctx};
     pipeline_worker *pws = util_malloc((size_t)n_threads * sizeof *pws);
-    for (int t = 0; t < n_threads; ++t) pws[t] = (pipeline_worker){&pl, worker_new(ww)};
+    for (int t = 0; t < n_threads; ++t) {
+        pws[t] = (pipeline_worker){&pl, ww->bgen ? bgen_scratch_new(ww->bgen) : NULL};
+    }
     parallel_ordered(n_threads, n_items, window, pws, sizeof *pws, pipeline_build, &pl, pipeline_put);
-    for (int t = 0; t < n_threads; ++t) worker_free(pws[t].wk);
+    for (int t = 0; t < n_threads; ++t) if (pws[t].scratch) bgen_scratch_free(pws[t].scratch);
     for (size_t j = 0; j < n_recs; ++j) rec_free(&recs[j]);
     free(pws);
     free(counts);
@@ -491,8 +471,7 @@ typedef struct {
     const window_writer *ww;
     const window *w;
     int start, end;
-    phased_allele_fn allele;
-    const void *ctx;
+    phased_view phased;
 } phased_ctx;
 
 static int phased_build(const void *ctx, int item, out_rec *recs) {
@@ -504,18 +483,19 @@ static int phased_build(const void *ctx, int item, out_rec *recs) {
         window_writer_rec_begin(ww, recs, &c->w->targ[m]->marker, OUT_PHASED);
         for (int s = 0; s < ww->samples->n; ++s) {
             int h1 = s << 1;
-            int a1 = c->allele(c->ctx, m, h1), a2 = 0;
-            if (ww->samples->is_diploid[s]) a2 = c->allele(c->ctx, m, h1 | 1);
+            int a1 = phased_allele(c->phased, m, h1), a2 = 0;
+            if (ww->samples->is_diploid[s]) a2 = phased_allele(c->phased, m, h1 | 1);
             window_writer_rec_gt(recs, a1, a2);
         }
     }
     return m_end - m_start;
 }
 
-void window_writer_print_phased(window_writer *ww, const window *w, int start, int end, phased_allele_fn allele, const void *ctx) {
-    phased_ctx c = {ww, w, start, end, allele, ctx};
-    int n_tasks = (end - start + PHASED_STEP - 1) / PHASED_STEP;
-    window_writer_print_records(ww, n_tasks, PHASED_STEP, phased_build, NULL, &c);
+void window_writer_print_phased(window_writer *ww, const window *w, int start, int end, phased_view phased) {
+    phased_ctx c = {ww, w, start, end, phased};
+    int n = end - start;
+    int n_tasks = n / PHASED_STEP + (n % PHASED_STEP != 0);
+    window_writer_print_records(ww, n_tasks, n < PHASED_STEP ? n : PHASED_STEP, phased_build, NULL, &c);
 }
 
 void window_writer_close(window_writer *ww) {

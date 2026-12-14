@@ -23,13 +23,13 @@ mkdir -p "$TSAN"
 rsync -a --delete --exclude build "$ROOT/Makefile" "$ROOT/java" "$ROOT/src" "$ROOT/third_party" "$ROOT/tests" "$TSAN/"
 # make does not rebuild objects when only CFLAGS change.
 make -C "$TSAN" clean > /dev/null
-make -C "$TSAN" CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=thread" build/beagle check-block-reader build/output/bgen_files_fixture \
+make -C "$TSAN" CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=thread" build/beagle check-block-reader check-pbwt-storage build/output/bgen_files_fixture \
   > "$TSAN/make.log" 2>&1 || { echo "FAIL ThreadSanitizer build ($TSAN/make.log)"; exit 1; }
 echo "PASS ThreadSanitizer build"
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 
-check_selection "$ROOT/tests/oracle-cases.txt" || exit 1
+plan=$(case_plan "$ROOT/tests/oracle-cases.txt") || exit 1
 fail=0
 if python3 "$ROOT/tests/check_bgen_files.py" "$TSAN/build/output/bgen_files_fixture"; then
   echo "PASS ThreadSanitizer BGEN partial-file cleanup"
@@ -45,7 +45,6 @@ else
   echo "FAIL ThreadSanitizer output refusals and read-ahead failures"; fail=1
 fi
 while read -r name expect _ args; do
-  selected "$name" || continue
   for traced in no yes; do
     [ $traced = yes ] && ! thread_dependent "$expect" && continue
     out="$OUT/$name.tsan.$traced"
@@ -61,5 +60,5 @@ while read -r name expect _ args; do
       echo "FAIL $name nthreads=18 traced=$traced tsan $VERDICT"; tail -5 "$out.run.log"; fail=1
     fi
   done
-done < <(cases)
+done <<< "$plan"
 exit $fail

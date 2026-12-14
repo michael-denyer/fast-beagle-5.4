@@ -64,8 +64,10 @@ struct bgen_writer {
  * haplotype by haplotype; NULL means the GT alleles are certain. */
 typedef struct {
     int a1, a2;
-    const char *ds;
-    const uint32_t *hap_q;
+    union {
+        const char *ds;
+        const uint32_t *hap_q;
+    };
 } bgen_call;
 
 /* What bgen_writer_put does with an encoded record. */
@@ -79,6 +81,7 @@ typedef enum { BGEN_REC_WRITE, BGEN_REC_FILTERED, BGEN_REC_MULTIALLELIC } bgen_r
 struct bgen_rec {
     const marker *mk;
     bgen_call *calls;  /* per sample */
+    bool phased;       /* selects hap_q or ds for every call in this record */
     uint32_t *hap_q;   /* 2 * (n_alleles - 1) per sample for bgen=phased; NULL otherwise */
     int n_alleles;
     uint32_t max;      /* the value of probability 1 in hap_q */
@@ -225,23 +228,27 @@ bgen_rec *bgen_rec_begin(const bgen_writer *bw, bgen_rec *rec, const marker *mk)
         util_exit("bgen: %d alleles is out of range for BGEN", n_alleles);
     rec->mk = mk;
     rec->calls = util_malloc(n * sizeof *rec->calls);
-    if (bw->mode == BGEN_PHASED && n_alleles > 1) {
-        size_t per_sample = 2 * (size_t)(n_alleles - 1);
-        if (n > SIZE_MAX / per_sample / sizeof *rec->hap_q) util_oom();
-        rec->hap_q = util_malloc(n * per_sample * sizeof *rec->hap_q);
-    } else {
-        rec->hap_q = NULL;
-    }
+    rec->phased = bw->mode == BGEN_PHASED;
+    rec->hap_q = rec->phased && n_alleles > 1
+        ? util_malloc(n * 2 * (size_t)(n_alleles - 1) * sizeof *rec->hap_q) : NULL;
     rec->n_alleles = n_alleles;
     rec->max = bw->max;
     return rec;
 }
 
-void bgen_rec_set_call(bgen_rec *rec, int s, int a1, int a2, const char *ds, const float *p1, const float *p2) {
+void bgen_rec_set_gt(bgen_rec *rec, int s, int a1, int a2, const char *ds) {
+    rec->calls[s] = rec->phased ? (bgen_call){.a1 = a1, .a2 = a2, .hap_q = NULL}
+                                : (bgen_call){.a1 = a1, .a2 = a2, .ds = ds};
+}
+
+void bgen_rec_set_probs(bgen_rec *rec, int s, int a1, int a2, const char *ds, const float *p1, const float *p2) {
+    if (rec->hap_q == NULL) {  /* PLINK2 or a reference-only marker */
+        bgen_rec_set_gt(rec, s, a1, a2, ds);
+        return;
+    }
     int n = rec->n_alleles;
-    uint32_t *q = rec->hap_q != NULL && p1 != NULL ? rec->hap_q + (size_t)s * 2 * (size_t)(n - 1) : NULL;
-    rec->calls[s] = (bgen_call){a1, a2, ds, q};
-    if (q == NULL) return;
+    uint32_t *q = rec->hap_q + (size_t)s * 2 * (size_t)(n - 1);
+    rec->calls[s] = (bgen_call){.hap_q = q};
     bgen_quantise(p1, n, rec->max, q);
     if (p2 != NULL) bgen_quantise(p2, n, rec->max, q + (n - 1));
 }
@@ -437,22 +444,22 @@ static void probability_block(const bgen_writer *bw, bgen_scratch *sc, const pli
     put_bits(b, probs, 2 * (size_t)n, bw->bits);
 }
 
-enum { BGEN_QUANTISE_STACK_MAX = 256 };
+enum { BGEN_QUANTISE_STACK = 256 };
 
 void bgen_quantise(const float *p, int n, uint32_t max, uint32_t *out) {
-    if (n < 1 || n > 0xffff) util_exit("bgen: %d alleles is out of range for BGEN", n);
-    uint32_t q_stack[BGEN_QUANTISE_STACK_MAX];
-    double rem_stack[BGEN_QUANTISE_STACK_MAX];
+    if (n <= 0) return;
+    uint32_t q_stack[BGEN_QUANTISE_STACK];
+    double rem_stack[BGEN_QUANTISE_STACK];
     uint32_t *q = q_stack;
     double *rem = rem_stack;
-    if (n > BGEN_QUANTISE_STACK_MAX) {
+    if (n > BGEN_QUANTISE_STACK) {
         q = util_malloc((size_t)n * sizeof *q);
         rem = util_malloc((size_t)n * sizeof *rem);
     }
     uint32_t sum = 0;
     for (int a = 0; a < n; ++a) {
         if (!isfinite(p[a])) {
-            if (n > BGEN_QUANTISE_STACK_MAX) {
+            if (q != q_stack) {
                 free(q);
                 free(rem);
             }
@@ -473,7 +480,7 @@ void bgen_quantise(const float *p, int n, uint32_t max, uint32_t *out) {
         ++sum;
     }
     for (int a = 0; a + 1 < n; ++a) out[a] = q[a];
-    if (n > BGEN_QUANTISE_STACK_MAX) {
+    if (q != q_stack) {
         free(q);
         free(rem);
     }

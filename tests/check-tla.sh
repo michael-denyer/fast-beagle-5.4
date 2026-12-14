@@ -1,57 +1,96 @@
 #!/bin/bash
-# Model-checks the TLA+ specs in tla/ with TLC over a matrix of constants.
-# docs/testing.md says what each spec models. Each run checks the spec's
-# invariants, no deadlock, and its liveness properties. Needs Java; downloads
-# tla2tools.jar TLA_VERSION into data/, checked against TLA_SHA256.
+# Model-checks the TLA+ specs in tla/ with everystate, a TLC-compatible model
+# checker, over a matrix of constants. docs/testing.md says what each spec
+# models. Each run checks the spec's invariants, no deadlock, and its liveness
+# properties. Downloads this platform's everystate EVERYSTATE_VERSION into data/,
+# checked against its sha256.
 #
-# Usage: tests/check-tla.sh [Spec ...]   (default: every spec in SPECS)
+# A spec with a tla/<Spec>.matrix also runs that matrix's witness runs, each
+# of which must reach the state its reach line names. With TLA_MUTATIONS=1 it
+# also checks that the runs catch every bug in tla/<Spec>.mutations. Both use
+# the runners of agent-formal-verify at FORMAL_VERIFY_COMMIT, which needs git
+# and Python 3.9 or later and is fetched into data/.
+#
+# Usage: [TLA_MUTATIONS=1] tests/check-tla.sh [Spec ...]   (default: every spec in SPECS)
 # shellcheck disable=SC2329  # the function named after each spec is called through SPECS
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SPECS=(ParallelOrdered BlockReader SlidingWindow FatalExit BgenCleanup VcfIt LineReader Bref3It RefSeqGroup WindowChain VcfIndex BgenWriter PhasingSchedule ClusterLifecycle HmmPass CompHapTracker)
+SPECS=(ParallelOrdered BlockReader SlidingWindow FatalExit BgenCleanup OutputPublish OutputCleanup VcfIt LineReader Bref3It RefSeqGroup WindowChain VcfIndex BgenWriter PhasingSchedule ClusterLifecycle HmmPass CompHapTracker)
 [ $# -gt 0 ] || set -- "${SPECS[@]}"
 for spec in "$@"; do
   known=0
   for s in "${SPECS[@]}"; do [ "$s" != "$spec" ] || known=1; done
   [ $known = 1 ] || { echo "FAIL unknown spec $spec"; exit 1; }
 done
-TLA_VERSION=v1.7.4
-TLA_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
-JAR="$ROOT/data/tla2tools-$TLA_VERSION.jar"
+EVERYSTATE_VERSION=v0.4.12
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) ES_ASSET=darwin-arm64 ES_SHA256=9cc917ad19df23575dd419dd0464e829daccf402b7f0738b4268e8b853ea3044 ;;
+  Darwin-x86_64) ES_ASSET=darwin-x64 ES_SHA256=6287b2f4cdad065ee08dca38f306860d861295671a2ba15527103b34367d6bf4 ;;
+  Linux-aarch64) ES_ASSET=linux-arm64 ES_SHA256=9315d21e45ee131f6e49b9ab95efa9aa099189cbc63d3957d6e98463b548c1a2 ;;
+  Linux-x86_64) ES_ASSET=linux-x64 ES_SHA256=31bbdb3ccccd7da2bcdcd1c2c76cce58bbf68b64ffe33a5deaa34c038f0795e1 ;;
+  *) echo "FAIL everystate $EVERYSTATE_VERSION has no build for $(uname -s) $(uname -m)"; exit 1 ;;
+esac
+TARBALL="$ROOT/data/everystate-$EVERYSTATE_VERSION-$ES_ASSET.tar.gz"
 SHA=$(command -v sha256sum || echo "shasum -a 256")
-# As in tests/fetch-fixtures.sh: run java rather than look for it.
-java -version > /dev/null 2>&1 || {
-  echo "FAIL java cannot run, and TLC needs it: put a JDK first on PATH" >&2
-  exit 1
-}
 
 mkdir -p "$ROOT/data"
-if [ ! -f "$JAR" ]; then
-  curl -LSf -o "$JAR.part" "https://github.com/tlaplus/tlaplus/releases/download/$TLA_VERSION/tla2tools.jar" \
-    || { echo "FAIL download tla2tools.jar $TLA_VERSION"; exit 1; }
-  mv "$JAR.part" "$JAR"
+if [ ! -f "$TARBALL" ]; then
+  curl -LSf -o "$TARBALL.part" "https://github.com/mattzcarey/everystate/releases/download/$EVERYSTATE_VERSION/everystate-$ES_ASSET.tar.gz" \
+    || { echo "FAIL download everystate $EVERYSTATE_VERSION $ES_ASSET"; exit 1; }
+  got=$($SHA "$TARBALL.part" | cut -d' ' -f1)
+  [ "$got" = "$ES_SHA256" ] || { echo "FAIL $TARBALL.part has sha256 $got, want $ES_SHA256"; exit 1; }
+  mv "$TARBALL.part" "$TARBALL"
 fi
-got=$($SHA "$JAR" | cut -d' ' -f1)
-[ "$got" = "$TLA_SHA256" ] || { echo "FAIL $JAR has sha256 $got, want $TLA_SHA256"; exit 1; }
+got=$($SHA "$TARBALL" | cut -d' ' -f1)
+[ "$got" = "$ES_SHA256" ] || { echo "FAIL $TARBALL has sha256 $got, want $ES_SHA256"; exit 1; }
 
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
+mkdir "$OUT/bin"
+tar -xzf "$TARBALL" -C "$OUT/bin" everystate || { echo "FAIL unpack $TARBALL"; exit 1; }
+ES="$OUT/bin/everystate"
 fail=0
-run=0
 
 # check <Spec> <label> <invariants> <properties> <<< "<constant assignments>":
-# one TLC run of tla/<Spec>.tla.
+# one everystate run of tla/<Spec>.tla.
 check() {
   local spec=$1 label=$2
-  run=$((run + 1))
   { echo "CONSTANTS"; cat; echo "SPECIFICATION Spec"; echo "INVARIANTS $3"; echo "PROPERTIES $4"; } > "$OUT/MC.cfg"
   cp "$ROOT/tla/$spec.tla" "$OUT/"
-  if java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 4 -metadir "$OUT/states-$run" \
-      -config "$OUT/MC.cfg" "$OUT/$spec.tla" > "$OUT/tlc.log" 2>&1 \
-      && grep -q "No error has been found" "$OUT/tlc.log"; then
-    echo "PASS $spec $label $(sed -n 's/.* \([0-9,]*\) distinct states found, 0 states left on queue.*/\1/p' "$OUT/tlc.log" | tail -1) distinct states found"
+  if "$ES" -workers 4 -config "$OUT/MC.cfg" "$OUT/$spec.tla" > "$OUT/everystate.log" 2>&1 \
+      && grep -q "No error has been found" "$OUT/everystate.log"; then
+    echo "PASS $spec $label $(sed -n 's/.* \([0-9,]*\) distinct states found, 0 states left on queue.*/\1/p' "$OUT/everystate.log" | tail -1) distinct states found"
   else
-    echo "FAIL $spec $label: $(grep -m1 "^Error:" "$OUT/tlc.log")"; grep -v "^\s*$" "$OUT/tlc.log" | tail -60; fail=1
+    echo "FAIL $spec $label: $(grep -m1 "^Error:" "$OUT/everystate.log")"; grep -v "^\s*$" "$OUT/everystate.log" | tail -60; fail=1
+  fi
+}
+
+# agent-formal-verify v0.4.32.
+FORMAL_VERIFY_COMMIT=88195a9bf732ccbe23d095c2a6ae5233a519ab5e
+
+# formal_verify_scripts: prints the runners' directory, fetching the pinned
+# commit into data/ when it is not there.
+formal_verify_scripts() {
+  local dir="$ROOT/data/agent-formal-verify-$FORMAL_VERIFY_COMMIT"
+  if [ "$(git -C "$dir" rev-parse HEAD 2> /dev/null)" != "$FORMAL_VERIFY_COMMIT" ]; then
+    rm -rf "$dir" "$dir.part"
+    git init "$dir.part" >&2 \
+      && git -C "$dir.part" fetch --depth 1 https://github.com/michael-denyer/agent-formal-verify "$FORMAL_VERIFY_COMMIT" \
+      && git -C "$dir.part" -c advice.detachedHead=false checkout FETCH_HEAD \
+      && [ "$(git -C "$dir.part" rev-parse HEAD)" = "$FORMAL_VERIFY_COMMIT" ] \
+      && mv "$dir.part" "$dir" || return 1
+  fi
+  echo "$dir/skills/formal-verify/scripts"
+}
+
+# matrix_checks <Spec>: the witness runs of tla/<Spec>.matrix and, with
+# TLA_MUTATIONS=1, the mutations in tla/<Spec>.mutations.
+matrix_checks() {
+  local spec=$1 scripts
+  scripts=$(formal_verify_scripts) || { echo "FAIL fetch agent-formal-verify $FORMAL_VERIFY_COMMIT"; fail=1; return; }
+  TLC_ENGINE=everystate EVERYSTATE="$ES" bash "$scripts/tlc-matrix.sh" "$ROOT/tla/$spec.matrix" witness || fail=1
+  if [ "${TLA_MUTATIONS:-}" = 1 ]; then
+    TLC_ENGINE=everystate EVERYSTATE="$ES" python3 "$scripts/mutate.py" "$ROOT/tla/$spec.mutations" || fail=1
   fi
 }
 
@@ -74,7 +113,7 @@ EOF
 }
 
 BlockReader() {
-  local invariants="TypeOK SlotsPartition ReaderSlotExclusive InOrder"
+  local invariants="TypeOK SlotsPartition ReaderSlotExclusive InOrder FailureInOrder"
   # The code has BLOCK_READER_SLOTS = 4; Slots = 1 is the boundary where a
   # missing broadcast stalls the pipeline.
   for slots in 1 2 3 4; do
@@ -122,6 +161,77 @@ BgenCleanup() {
     "TypeOK NoPartialAfterCleanup CompletedSurvive" "Terminates" <<EOF
   Members = {bgen, info, sample}
 EOF
+}
+
+OutputPublish() {
+  for n in 2 5; do
+    check OutputPublish "members=$n" \
+      "TypeOK IndexMatches Recoverable FinalNames" "Terminates" <<EOF
+  N = $n
+EOF
+  done
+}
+
+OutputCleanup() {
+  # tla/OutputCleanup.matrix's constant sets, each checked against every property.
+  # N Existed WriteIndex Others OthersExit Signals ErrorBeforePub RenameFails RestoreFails Start
+  while read -r n existed index others exits signals error rename restore start; do
+    check OutputCleanup "n=$n existed=$existed index=$index others=$others exit=$exits signals=$signals error=$error rename=$rename restore=$restore start=$start" \
+      "TypeOK OneCleanup BackupsSurvive OnlyPrivateRemoved ErrorKeepsOld SignalCleans InterruptKeeps NewNotLost ErrorRemovesDir SuccessPublishes RollbackRestores ExitEndsCleanly" \
+      "Terminates" <<EOF
+  N = $n
+  Existed = $existed
+  WriteIndex = $index
+  Others = $others
+  OthersExit = $exits
+  Signals = $signals
+  ErrorBeforePub = $error
+  RenameFails = $rename
+  RestoreFails = $restore
+  Start = "$start"
+EOF
+  done <<'RUNS'
+2 {1,2} FALSE {r1} FALSE 0 FALSE FALSE FALSE stage
+3 {2} TRUE {r1} FALSE 0 FALSE FALSE FALSE write
+3 {1,2,3} TRUE {r1} FALSE 0 FALSE FALSE FALSE publish
+2 {1,2} TRUE {r1} TRUE 2 FALSE FALSE FALSE publish
+2 {1,2} TRUE {r1} FALSE 1 TRUE FALSE FALSE write
+2 {1,2} TRUE {r1} FALSE 1 TRUE FALSE FALSE stage
+2 {1,2} TRUE {r1} FALSE 1 FALSE TRUE FALSE publish
+3 {2,3} TRUE {r1} FALSE 2 FALSE TRUE FALSE publish
+2 {1,2} TRUE {r1} TRUE 0 TRUE FALSE FALSE write
+2 {1,2} TRUE {r1} TRUE 0 FALSE TRUE FALSE publish
+2 {1,2} TRUE {r1} TRUE 0 FALSE FALSE TRUE publish
+2 {1,2} TRUE {r1} FALSE 0 FALSE TRUE TRUE publish
+2 {1,2} TRUE {r1} FALSE 0 TRUE TRUE FALSE publish
+3 {2} TRUE {r1} TRUE 0 FALSE FALSE FALSE write
+2 {1,2} TRUE {r1,r2} TRUE 1 FALSE FALSE FALSE publish
+2 {2} FALSE {r1} FALSE 2 FALSE FALSE FALSE publish
+2 {2} FALSE {r1} FALSE 1 TRUE FALSE FALSE publish
+2 {2} FALSE {r1} TRUE 0 FALSE FALSE FALSE publish
+2 {2} FALSE {r1} FALSE 1 FALSE FALSE FALSE publish
+2 {2} FALSE {r1} FALSE 1 FALSE FALSE FALSE write
+2 {2} FALSE {r1} FALSE 0 FALSE TRUE FALSE publish
+2 {2} FALSE {r1} FALSE 0 FALSE TRUE TRUE publish
+2 {2} FALSE {r1} FALSE 0 FALSE FALSE FALSE publish
+3 {1,2,3} TRUE {r1} FALSE 0 TRUE FALSE FALSE stage
+2 {1,2} TRUE {r1} TRUE 0 FALSE FALSE FALSE publish
+2 {1,2} TRUE {r1} FALSE 2 FALSE FALSE FALSE publish
+2 {2} FALSE {r1} FALSE 1 FALSE FALSE FALSE stage
+2 {2} FALSE {} FALSE 1 TRUE FALSE FALSE publish
+2 {2} FALSE {r1} TRUE 1 FALSE FALSE FALSE publish
+2 {1,2} TRUE {r1} FALSE 1 FALSE FALSE FALSE publish
+3 {1,2,3} TRUE {r1} FALSE 2 FALSE TRUE FALSE publish
+2 {1,2} TRUE {r1} FALSE 0 FALSE FALSE FALSE stage
+2 {1,2} TRUE {r1} FALSE 1 FALSE FALSE FALSE stage
+2 {1,2} TRUE {r1} TRUE 0 FALSE FALSE FALSE write
+2 {1,2} TRUE {r1,r2} TRUE 0 FALSE FALSE FALSE publish
+2 {1,2} TRUE {r1} FALSE 0 TRUE FALSE FALSE write
+2 {1,2} TRUE {r1} TRUE 1 FALSE FALSE FALSE publish
+2 {1,2} TRUE {r1} FALSE 0 FALSE TRUE FALSE publish
+3 {3} TRUE {r1} FALSE 0 FALSE TRUE FALSE publish
+RUNS
+  matrix_checks OutputCleanup
 }
 
 VcfIt() {

@@ -86,8 +86,9 @@ oracle_trace() {
 trace_threads() {
   local t thread_cases
   # shellcheck source=cases.sh
-  thread_cases=$(ROOT=$PWD; source tests/cases.sh; cases | while read -r name expect _; do
+  thread_cases=$(ROOT=$PWD; source tests/cases.sh; case_plan tests/oracle-cases.txt | while read -r name expect _; do
     if thread_dependent "$expect"; then printf '%s ' "$name"; fi; done) || return 1
+  [ -n "$thread_cases" ] || { echo "FAIL no thread-dependent cases"; return 1; }
   for t in 1 18; do
     # shellcheck disable=SC2086  # the seam list splits into arguments
     NTHREADS=$t CASES="$thread_cases" tests/check-trace.sh $THREAD_SEAMS || return 1
@@ -114,6 +115,10 @@ step core security-bounds make check-security-bounds
 step core ibs2-bounds make check-ibs2-bounds
 step core imp-bounds make check-imp-bounds
 step core hmm-updater make check-hmm-updater
+step core state-probs make check-state-probs
+step core pbwt-neighbors make check-pbwt-neighbors
+step core pbwt-storage make check-pbwt-storage
+step core security make check-security check-security-refusals
 step full java-jar oracle-jar tests/check-oracle.sh java -ea -jar data/beagle.29Oct24.c8e.jar
 step full java-jar failures-jar tests/check-failures.sh java -ea -jar data/beagle.29Oct24.c8e.jar
 step full java-jar log-jar tests/check-log.sh java -ea -jar data/beagle.29Oct24.c8e.jar

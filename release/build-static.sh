@@ -43,32 +43,33 @@ echo "$HTSLIB_SHA256  $work/htslib.tar.bz2" | $sum -c -
 echo "$LIBDEFLATE_SHA256  $work/libdeflate.tar.gz" | $sum -c -
 tar -xjf "$work/htslib.tar.bz2" -C "$work"
 tar -xzf "$work/libdeflate.tar.gz" -C "$work"
-if [ "$os" = linux ]; then
-  lib_cflags=(-O2 -fPIC -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
-  bin_cflags="-O2 -g -fPIE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -I$htslib_prefix/include"
-  bin_ldflags="-L$htslib_prefix/lib -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack"
-else
-  lib_cflags=(-O2 -fPIC -fstack-protector-strong)
-  bin_cflags="-O2 -g -I$htslib_prefix/include"
-  bin_ldflags="-L$htslib_prefix/lib"
-fi
 # Only static libraries go in the prefix, so -lhts and -ldeflate cannot pick
 # shared ones.
 mkdir -p "$htslib_prefix/include/htslib" "$htslib_prefix/lib"
+if [ "$os" = linux ]; then
+  hardening_cflags="-fstack-protector-strong -fstack-clash-protection -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2"
+  bin_cflags="-fPIE $hardening_cflags"
+  bin_ldflags="-pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack"
+else
+  hardening_cflags="-fstack-protector-strong"
+  bin_cflags=""
+  bin_ldflags=""
+fi
+
 (
   cd "$libdeflate_src"
-  read -r -a cc_cmd <<< "${CC:-cc}"
   # libdeflate builds from its lib/ sources alone. Both lib/arm and lib/x86
   # have a cpu_features.c, so each object is named after its whole path.
   for src in lib/*.c lib/*/*.c; do
-    "${cc_cmd[@]}" "${lib_cflags[@]}" -c -o "${src//\//_}.o" "$src"
+    # shellcheck disable=SC2086  # intentional word splitting of flag list
+    ${CC:-cc} -O2 -fPIC $hardening_cflags -c -o "${src//\//_}.o" "$src"
   done
   ar rcs "$htslib_prefix/lib/libdeflate.a" ./*.o
   cp libdeflate.h "$htslib_prefix/include/"
 )
 (
   cd "$htslib_src"
-  ./configure CFLAGS="-g ${lib_cflags[*]}" CPPFLAGS="-I$htslib_prefix/include" LDFLAGS="-L$htslib_prefix/lib" \
+  ./configure CFLAGS="-g -O2 -fPIC $hardening_cflags" CPPFLAGS="-I$htslib_prefix/include" LDFLAGS="-L$htslib_prefix/lib" \
     --disable-libcurl --disable-gcs --disable-s3 --disable-plugins --disable-bz2 --disable-lzma --with-libdeflate
   make -j"$jobs" lib-static
 )
@@ -80,8 +81,8 @@ cp "$htslib_src/libhts.a" "$htslib_prefix/lib/"
 # line. build/beagle already holds third_party/libdeflate's compressor, so the
 # link takes from libdeflate.a only what that copy lacks: the decompressor,
 # crc32 and the gzip wrappers.
-LDLIBS="-ldeflate -lz" make -j"$jobs" HTSLIB_PREFIX= CFLAGS="$bin_cflags" \
-  LDFLAGS="$bin_ldflags" build/beagle
+LDLIBS="-ldeflate -lz" make -j"$jobs" HTSLIB_PREFIX= CFLAGS="-O2 -g $bin_cflags -I$htslib_prefix/include" \
+  LDFLAGS="-L$htslib_prefix/lib $bin_ldflags" build/beagle
 
 if [ "$os" = linux ]; then deps=$(ldd build/beagle); else deps=$(otool -L build/beagle); fi
 echo "$deps"

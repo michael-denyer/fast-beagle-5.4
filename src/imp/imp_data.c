@@ -81,29 +81,22 @@ static int_list targ_clust_start_end(const double *pos, const int_list *block_en
 /* HaplotypeCoder.codeTarg: numbers the target haplotypes' allele sequences
  * over [start, end) from 1 in order of first appearance. seq_map[j] maps a
  * (sequence before marker start + j, allele) pair to the next sequence. */
-static int code_targ(const imp_data *id, int start, int end, int **seq_map, size_t *seq_map_len, int *targ_seq) {
+static int code_targ(const imp_data *id, int start, int end, int **seq_map, int *targ_seq) {
     const window *w = id->w;
     for (int h = 0; h < id->n_targ_haps; ++h) targ_seq[h] = 1;
     int seq_cnt = 2;
     for (int j = 0; j < end - start; ++j) {
         int m = start + j;
         int n_alleles = marker_n_alleles(&w->targ[m]->marker);
-        if (n_alleles <= 0 || seq_cnt <= 0
-                || (size_t)seq_cnt > (size_t)INT32_MAX / (size_t)n_alleles
-                || (size_t)seq_cnt * (size_t)n_alleles > SIZE_MAX / sizeof **seq_map) {
-            util_exit(PROGRAM ": seq_map size overflow (%d * %d)", seq_cnt, n_alleles);
-        }
+        if (n_alleles <= 0 || seq_cnt <= 0 || (size_t)seq_cnt > (size_t)INT_MAX / (size_t)n_alleles)
+            util_exit(PROGRAM ": sequence table size overflows int (%d * %d)", seq_cnt, n_alleles);
         size_t size = (size_t)seq_cnt * (size_t)n_alleles;
-        seq_map_len[j] = size;
+        if (size > SIZE_MAX / sizeof **seq_map) util_oom();
         seq_map[j] = util_malloc(size * sizeof **seq_map);
         memset(seq_map[j], 0, size * sizeof **seq_map);
-        int prev_cnt = seq_cnt;
         seq_cnt = 1;
         for (int h = 0; h < id->n_targ_haps; ++h) {
-            int al = id->targ_allele(id->targ_ctx, m, h);
-            if (targ_seq[h] < 0 || targ_seq[h] >= prev_cnt || al < 0 || al >= n_alleles)
-                util_exit(PROGRAM ": sequence index out of bounds");
-            size_t index = (size_t)n_alleles * (size_t)targ_seq[h] + (size_t)al;
+            size_t index = (size_t)n_alleles * (size_t)targ_seq[h] + (size_t)phased_allele(id->phased, m, h);
             if (seq_map[j][index] == 0) seq_map[j][index] = seq_cnt++;
             targ_seq[h] = seq_map[j][index];
         }
@@ -127,9 +120,8 @@ static void code_cluster(const imp_data *id, int start, int end, hap_seq_map *hs
     const window *w = id->w;
     int n = end - start;
     int **seq_map = util_malloc((size_t)n * sizeof *seq_map);
-    size_t *seq_map_len = util_malloc((size_t)n * sizeof *seq_map_len);
     hs->targ_seq = util_malloc((size_t)id->n_targ_haps * sizeof *hs->targ_seq);
-    hs->n_seq = code_targ(id, start, end, seq_map, seq_map_len, hs->targ_seq);
+    hs->n_seq = code_targ(id, start, end, seq_map, hs->targ_seq);
     if (is_hap_coded(w, start, end)) {
         const ref_gt_rec *first = restricted_ref(w, start);
         hs->group = first->group;
@@ -141,10 +133,7 @@ static void code_cluster(const imp_data *id, int start, int end, hap_seq_map *hs
             int n_alleles = marker_n_alleles(&rec->marker);
             for (int s = 0; s < n_seq1; ++s) {
                 if (hs->ref_seq[s] > 0) {
-                    int al = rec->seq_to_allele[s];
-                    if (al < 0 || al >= n_alleles) util_exit(PROGRAM ": sequence index out of bounds");
-                    size_t index = (size_t)hs->ref_seq[s] * (size_t)n_alleles + (size_t)al;
-                    if (index >= seq_map_len[j]) util_exit(PROGRAM ": sequence index out of bounds");
+                    size_t index = (size_t)hs->ref_seq[s] * (size_t)n_alleles + (size_t)rec->seq_to_allele[s];
                     hs->ref_seq[s] = seq_map[j][index];
                 }
             }
@@ -158,17 +147,13 @@ static void code_cluster(const imp_data *id, int start, int end, hap_seq_map *hs
             int n_alleles = marker_n_alleles(&rec->marker);
             for (int h = 0; h < id->n_ref_haps; ++h) {
                 if (hs->ref_seq[h] > 0) {
-                    int al = ref_gt_rec_get(rec, h);
-                    if (al < 0 || al >= n_alleles) util_exit(PROGRAM ": sequence index out of bounds");
-                    size_t index = (size_t)hs->ref_seq[h] * (size_t)n_alleles + (size_t)al;
-                    if (index >= seq_map_len[j]) util_exit(PROGRAM ": sequence index out of bounds");
+                    size_t index = (size_t)hs->ref_seq[h] * (size_t)n_alleles + (size_t)ref_gt_rec_get(rec, h);
                     hs->ref_seq[h] = seq_map[j][index];
                 }
             }
         }
     }
     for (int j = 0; j < n; ++j) free(seq_map[j]);
-    free(seq_map_len);
     free(seq_map);
 }
 
@@ -215,10 +200,9 @@ static void trace(const imp_data *id, float err_rate) {
 }
 
 void imp_data_init(imp_data *id, const par *p, const window *w, const samples *targ_samples,
-        phased_allele_fn targ_allele, const void *targ_ctx, const genetic_map *gm) {
+        phased_view phased, const genetic_map *gm) {
     id->w = w;
-    id->targ_allele = targ_allele;
-    id->targ_ctx = targ_ctx;
+    id->phased = phased;
     const marker **markers = util_malloc((size_t)w->n_targ * sizeof *markers);
     for (int m = 0; m < w->n_targ; ++m) markers[m] = &w->targ[m]->marker;
     double *targ_pos = cum_pos(gm, markers, w->n_targ);

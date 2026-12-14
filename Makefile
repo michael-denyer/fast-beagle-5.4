@@ -2,28 +2,21 @@ CC ?= cc
 CFLAGS ?= -O2 -g
 UNAME_S := $(shell uname -s)
 # Part of correctness, not tuning: see the plan's Architecture section.
-override CFLAGS += -std=c11 -Wall -Wextra -Werror -ffp-contract=off -fno-fast-math -fwrapv -Isrc -Ithird_party/libdeflate
-# Honours the `#pragma omp simd` lines on the HMM value loops. It links no OpenMP runtime.
-override CFLAGS += -fopenmp-simd
-# Compiler and linker hardening that does not affect IEEE-754 results.
-override CFLAGS += -fstack-protector-strong -Wformat -Wformat-security -Wvla
+override CFLAGS += -std=c11 -Wall -Wextra -Werror -Wformat -Wformat-security -Wvla -fstack-protector-strong -ffp-contract=off -fno-fast-math -fwrapv -Isrc -Ithird_party/libdeflate
 ifeq ($(UNAME_S),Linux)
-override CFLAGS += -fPIE
-LAST_OPT := $(lastword $(filter -O%,$(CFLAGS)))
-ifneq ($(filter -O -O1 -O2 -O3 -Os -Og -Oz -Ofast,$(LAST_OPT)),)
-ifeq ($(filter -fsanitize=%,$(CFLAGS)),)
+LAST_OPT := $(lastword $(filter -O -O%,$(CFLAGS)))
+ifneq ($(filter -O -O1 -O2 -O3 -Os -Oz -Og -Ofast,$(LAST_OPT)),)
+ifeq ($(filter -fsanitize=% -D_FORTIFY_SOURCE%,$(CFLAGS)),)
 override CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
 endif
 endif
-override LDFLAGS += -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack
 endif
+# Honours the `#pragma omp simd` lines on the HMM value loops. It links no OpenMP runtime.
+override CFLAGS += -fopenmp-simd
 # fdlibm is kept as upstream wrote it; these warnings flag its style, not bugs.
 FDLIBM_CFLAGS := -Wno-dangling-else -Wno-sign-compare
 # libdeflate 1.25 as plink2 vendors it (bgen=plink2 must compress as plink2 does), built with its own flags.
 LIBDEFLATE_CFLAGS := -O2 -fPIC -fstack-protector-strong
-ifeq ($(UNAME_S),Linux)
-LIBDEFLATE_CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
-endif
 JAVA ?= java
 JAVAC ?= javac
 PREFIX ?= /usr/local
@@ -42,7 +35,7 @@ JCOMPAT_FIXTURES := random math numbers utf8 parse parseint pqueue search
 LIBDEFLATE_OBJ := $(patsubst %.c,build/obj/%.o,$(wildcard third_party/libdeflate/lib/*.c third_party/libdeflate/lib/*/*.c))
 BEAGLE_OBJ := $(sort $(patsubst src/%.c,build/obj/%.o,$(wildcard src/*/*.c)) $(JCOMPAT_OBJ) $(LIBDEFLATE_OBJ))
 
-.PHONY: all install check-jcompat check-bgen-unit check-records check-bgen-files check-vcf-index check-tbi check-tracker check-oom check-interval check-markers check-line-reader check-block-reader check-sliding-window check-hmm-updater check-snv-perms check-security-bounds check-ibs2-bounds check-imp-bounds check-piece-size java-trace clean
+.PHONY: all install check-jcompat check-bgen-unit check-records check-bgen-files check-vcf-index check-tbi check-tracker check-oom check-interval check-markers check-line-reader check-block-reader check-sliding-window check-hmm-updater check-state-probs check-pbwt-neighbors check-pbwt-storage check-snv-perms check-security-bounds check-ibs2-bounds check-imp-bounds check-security check-security-refusals check-piece-size java-trace clean
 .SECONDARY:
 .DELETE_ON_ERROR:
 all: build/beagle
@@ -156,6 +149,27 @@ build/phase/hmm_updater_test: tests/phase/hmm_updater_test.c build/obj/phase/hmm
 	@mkdir -p $(@D)
 	$(LINK)
 
+check-state-probs: build/imp/state_probs_test
+	./build/imp/state_probs_test
+
+build/imp/state_probs_test: tests/imp/state_probs_test.c src/imp/imp_ls.c $(filter-out build/obj/main/main.o build/obj/imp/imp_ls.o,$(BEAGLE_OBJ))
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out src/imp/imp_ls.c,$^) -lhts $(LDLIBS)
+
+check-pbwt-neighbors: build/phase/pbwt_neighbors_test
+	./build/phase/pbwt_neighbors_test
+
+build/phase/pbwt_neighbors_test: tests/phase/pbwt_neighbors_test.c src/phase/pbwt_phase_ibs.c $(filter-out build/obj/main/main.o build/obj/phase/pbwt_phase_ibs.o,$(BEAGLE_OBJ))
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out src/phase/pbwt_phase_ibs.c,$^) -lhts $(LDLIBS)
+
+check-pbwt-storage: build/phase/pbwt_storage_test
+	./build/phase/pbwt_storage_test
+
+build/phase/pbwt_storage_test: tests/phase/pbwt_storage_test.c $(filter-out build/obj/main/main.o,$(BEAGLE_OBJ))
+	@mkdir -p $(@D)
+	$(LINK)
+
 check-line-reader: build/blbutil/line_reader_test
 	./build/blbutil/line_reader_test
 
@@ -198,6 +212,30 @@ check-imp-bounds: build/imp/imp_bounds_test
 build/imp/imp_bounds_test: tests/imp/imp_bounds_test.c src/imp/imp_ibs.c $(filter-out build/obj/main/main.o build/obj/imp/imp_ibs.o,$(BEAGLE_OBJ))
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out src/imp/imp_ibs.c,$^) -lhts $(LDLIBS)
+
+check-security: build/security/imp_ibs_test build/security/window_writer_test build/security/security_test
+	./build/security/imp_ibs_test
+	./build/security/window_writer_test
+	./build/security/security_test
+
+check-security-refusals: build/security/refusals_test
+	./build/security/refusals_test
+
+build/security/imp_ibs_test: tests/security/imp_ibs_test.c src/imp/imp_ibs.c $(filter-out build/obj/main/main.o build/obj/imp/imp_ibs.o,$(BEAGLE_OBJ))
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out src/imp/imp_ibs.c,$^) -lhts $(LDLIBS)
+
+build/security/window_writer_test: tests/security/window_writer_test.c src/main/window_writer.c $(filter-out build/obj/main/main.o build/obj/main/window_writer.o,$(BEAGLE_OBJ))
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out src/main/window_writer.c,$^) -lhts $(LDLIBS)
+
+build/security/security_test: tests/security/security_test.c $(filter-out build/obj/main/main.o,$(BEAGLE_OBJ))
+	@mkdir -p $(@D)
+	$(LINK)
+
+build/security/refusals_test: tests/security/refusals_test.c src/bref/bref3_it.c $(filter-out build/obj/main/main.o build/obj/bref/bref3_it.o,$(BEAGLE_OBJ))
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out src/bref/bref3_it.c,$^) -lhts $(LDLIBS)
 
 # The scheduling test includes the implementation to interpose unlock.
 # It links the engine without main.o, since the test defines its own main.

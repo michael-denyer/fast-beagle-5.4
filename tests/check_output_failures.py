@@ -3,9 +3,12 @@
 
 import gzip
 import os
+import pwd
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -31,14 +34,26 @@ INPUTS = {
 }
 
 
-def run(args):
+def run(args, *, wrapper=(), env=None):
     return subprocess.run(
-        [str(BEAGLE), "nthreads=2", "seed=-99999", *[f"{k}={v}" for k, v in args.items()]],
+        [*wrapper, str(BEAGLE), "nthreads=2", "seed=-99999", *[f"{k}={v}" for k, v in args.items()]],
+        env=env,
         capture_output=True,
         text=True,
         timeout=30,
         check=False,
     )
+
+
+def interposer(path, code, *originals):
+    """Build a macOS dylib in which code's static function replacement_<name> stands in for each original name."""
+    entries = ", ".join(f"{{(const void *)replacement_{name}, (const void *){name}}}" for name in originals)
+    source = (
+        code + "__attribute__((used)) static struct { const void *r, *o; } interpose[]\n"
+        f'    __attribute__((section("__DATA,__interpose"))) = {{{entries}}};\n'
+    )
+    subprocess.run(["cc", "-dynamiclib", "-o", path, "-x", "c", "-"], input=source, text=True, check=True)
+    return {**os.environ, "DYLD_INSERT_LIBRARIES": str(path)}
 
 
 class OutputFailures(unittest.TestCase):
@@ -176,6 +191,448 @@ class OutputFailures(unittest.TestCase):
             self.assertFalse(index.exists())
             with gzip.open(root / "result.vcf.gz", "rt") as f:
                 self.assertEqual([row.split("\t")[0] for row in f if not row.startswith("#")], ["2", "2"])
+
+    def test_failed_rerun_keeps_last_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "result"
+            args = {"out": prefix, "bgen": "phased", "tbi": "true"}
+            first = run({**args, "gt": ROOT / "data/ref.vcf.gz"})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            vcf = prefix.with_suffix(".vcf.gz")
+            vcf.chmod(0o600)
+            previous = {
+                prefix.with_suffix(s): prefix.with_suffix(s).read_bytes() for s in (".vcf.gz", *OPTIONAL_SUFFIXES)
+            }
+            log = prefix.with_suffix(".log")
+            old_log = log.read_bytes()
+            refused = run({**args, "gt": vcf})
+            self.assertEqual(refused.returncode, 1, refused.stderr)
+            self.assertIn("VCF output file equals input file", refused.stderr)
+            self.assertEqual(log.read_bytes(), old_log)
+            self.assertEqual({p: p.read_bytes() for p in previous}, previous)
+
+            # A file size limit makes the staged VCF fail during compression.
+            # Ignore SIGXFSZ in the child so the writer receives a write error.
+            limit = ("bash", "-c", 'trap "" XFSZ; ulimit -f 16 || exit 2; exec "$@"', "limited")
+            broken = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix}, wrapper=limit)
+            self.assertEqual(broken.returncode, 1, broken.stderr)
+            self.assertIn(f"Error writing {vcf}", broken.stderr)
+            self.assertEqual({p: p.read_bytes() for p in previous}, previous)
+            self.assertFalse(list(Path(tmp).glob("result.tmp.*")))
+
+            failed = run({**args, "gt": ROOT / "data/target.nan.vcf.gz", "ref": ROOT / "data/ref.nan.vcf.gz", "err": 0})
+            self.assertEqual(failed.returncode, 1, failed.stderr)
+            self.assertIn("cannot encode a non-finite allele probability", failed.stderr)
+            self.assertIn(failed.stderr.strip(), log.read_text())
+            self.assertEqual({p: p.read_bytes() for p in previous}, previous)
+            self.assertFalse(list(Path(tmp).glob("result.tmp.*")))
+
+            target = Path(tmp) / "target.vcf"
+            target.write_text(VCF)
+            completed = run({**args, "gt": target})
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            for path, old in previous.items():
+                self.assertNotEqual(path.read_bytes(), old, path)
+            self.assertEqual(vcf.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(list(Path(tmp).glob("result.tmp.*")))
+
+    def test_rerun_keeps_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "result"
+            target = Path(tmp) / "target.vcf"
+            target.write_text(VCF)
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix, "bgen": "phased"})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            vcf = prefix.with_suffix(".vcf.gz")
+            others = [g for g in os.getgroups() if g != vcf.stat().st_gid]
+            if not others:
+                self.skipTest("needs membership of a second group")
+            data = [prefix.with_suffix(s) for s in (".vcf.gz", ".bgen", ".info", ".sample")]
+            for path in data:
+                os.chown(path, -1, others[0])
+            old = vcf.read_bytes()
+            rerun = run({"gt": target, "out": prefix, "bgen": "phased"})
+            self.assertEqual(rerun.returncode, 0, rerun.stderr)
+            self.assertNotEqual(vcf.read_bytes(), old)
+            self.assertEqual({p: p.stat().st_gid for p in data}, {p: others[0] for p in data})
+
+    def test_rerun_without_directory_write_access(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            prefix = out_dir / "result"
+            target = Path(tmp) / "target.vcf"
+            target.write_text(VCF)
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            vcf = prefix.with_suffix(".vcf.gz")
+            old, inode = vcf.read_bytes(), vcf.stat().st_ino
+            out_dir.chmod(0o555)
+            try:
+                rerun = run({"gt": target, "out": prefix})
+            finally:
+                out_dir.chmod(0o755)
+            self.assertEqual(rerun.returncode, 0, rerun.stderr)
+            self.assertNotEqual(vcf.read_bytes(), old)
+            self.assertEqual(vcf.stat().st_ino, inode)
+
+            # A new index needs a directory entry, so refuse before rewriting the VCF.
+            rewritten = vcf.read_bytes()
+            out_dir.chmod(0o555)
+            try:
+                indexed = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix, "tbi": "true"})
+            finally:
+                out_dir.chmod(0o755)
+            self.assertEqual(indexed.returncode, 1, indexed.stderr)
+            self.assertIn(f"Error staging {prefix}: ", indexed.stderr)
+            self.assertEqual(vcf.read_bytes(), rewritten)
+
+    def test_rerun_where_only_subdirectories_are_denied(self):
+        if sys.platform != "darwin" or os.geteuid() == 0:
+            self.skipTest("needs a macOS access control entry that applies to this user")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            prefix = out_dir / "result"
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            deny = f"{pwd.getpwuid(os.getuid()).pw_name} deny add_subdirectory"
+            subprocess.run(["chmod", "+a", deny, out_dir], check=True)
+            try:
+                rerun = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix, "tbi": "true"})
+            finally:
+                subprocess.run(["chmod", "-N", out_dir], check=True)
+            self.assertEqual(rerun.returncode, 0, rerun.stderr)
+            self.assertTrue(Path(f"{prefix}.vcf.gz.tbi").is_file())
+
+    def test_interrupted_rerun_removes_staged_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "result"
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix, "bgen": "phased"})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            previous = {prefix.with_suffix(s): prefix.with_suffix(s).read_bytes() for s in (".vcf.gz", ".bgen")}
+            fifo = root / "target.vcf"
+            os.mkfifo(fifo)
+            # An inherited SIG_IGN, as nohup leaves for SIGHUP, must survive staging.
+            ignore_hup = ("bash", "-c", 'trap "" HUP; exec "$@"', "ignore-hup")
+            proc = subprocess.Popen(
+                [*ignore_hup, str(BEAGLE), "nthreads=2", "seed=-99999", f"gt={fifo}", f"out={prefix}", "bgen=phased"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                with open(fifo, "w") as feed:
+                    # Several 64 KiB reads of whole 40 cM windows reach the
+                    # staged VCF. The last partial read then stalls.
+                    header = "".join(VCF.splitlines(keepends=True)[:2])
+                    record = "1\t{}\t.\tA\tC\t.\t.\t.\tGT\t0|1\t1|0\t0|0\n"
+                    feed.write(header + "".join(record.format(100 + 100000 * j) for j in range(5000)))
+                    feed.flush()
+                    deadline = time.monotonic() + 20
+                    while not list(root.glob("result.tmp.*/new.vcf.gz")):
+                        self.assertIsNone(proc.poll(), "exited before writing the staged VCF")
+                        self.assertLess(time.monotonic(), deadline, "staged VCF never appeared")
+                        time.sleep(0.05)
+                    proc.send_signal(signal.SIGHUP)
+                    time.sleep(0.3)
+                    self.assertIsNone(proc.poll(), "an ignored SIGHUP ended the run")
+                    proc.send_signal(signal.SIGTERM)
+                    self.assertEqual(proc.wait(timeout=20), -signal.SIGTERM)
+            finally:
+                proc.kill()
+                proc.wait()
+            self.assertFalse(list(root.glob("result.tmp.*")))
+            self.assertEqual({p: p.read_bytes() for p in previous}, previous)
+
+    def test_second_interrupt_waits_for_cleanup(self):
+        if sys.platform != "darwin":
+            self.skipTest("slows unlink with a macOS interposer")
+        slow_unlink = (
+            "#include <string.h>\n#include <unistd.h>\n"
+            'static int slow(const char *p) { if (strstr(p, "/new.")) usleep(500000); return unlink(p); }\n'
+            "__attribute__((used)) static struct { const void *r, *o; } interpose[]\n"
+            '    __attribute__((section("__DATA,__interpose"))) = {{(const void *)slow, (const void *)unlink}};\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "result"
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix, "bgen": "phased"})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            dylib = root / "slow_unlink.dylib"
+            subprocess.run(["cc", "-dynamiclib", "-o", dylib, "-x", "c", "-"], input=slow_unlink, text=True, check=True)
+            fifo = root / "target.vcf"
+            os.mkfifo(fifo)
+            proc = subprocess.Popen(
+                [str(BEAGLE), "nthreads=2", "seed=-99999", f"gt={fifo}", f"out={prefix}", "bgen=phased"],
+                env={**os.environ, "DYLD_INSERT_LIBRARIES": str(dylib)},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                with open(fifo, "w") as feed:
+                    header = "".join(VCF.splitlines(keepends=True)[:2])
+                    record = "1\t{}\t.\tA\tC\t.\t.\t.\tGT\t0|1\t1|0\t0|0\n"
+                    feed.write(header + "".join(record.format(100 + 100000 * j) for j in range(5000)))
+                    feed.flush()
+                    deadline = time.monotonic() + 20
+                    while not list(root.glob("result.tmp.*/new.vcf.gz")):
+                        self.assertIsNone(proc.poll(), "exited before writing the staged VCF")
+                        self.assertLess(time.monotonic(), deadline, "staged VCF never appeared")
+                        time.sleep(0.05)
+                    # The first handler blocks these on its thread, so the second
+                    # lands on another thread while the first is removing files.
+                    proc.send_signal(signal.SIGTERM)
+                    time.sleep(0.2)
+                    proc.send_signal(signal.SIGTERM)
+                    self.assertEqual(proc.wait(timeout=20), -signal.SIGTERM)
+            finally:
+                proc.kill()
+                proc.wait()
+            self.assertFalse(list(root.glob("result.tmp.*")))
+
+    def test_interrupt_while_staging_removes_private_directory(self):
+        if sys.platform != "darwin":
+            self.skipTest("slows mkdtemp with a macOS interposer")
+        slow_mkdtemp = (
+            "#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
+            "static char *replacement_mkdtemp(char *t) {\n"
+            '    char *d = mkdtemp(t);\n    if (d && strstr(t, ".tmp.")) usleep(1000000);\n    return d;\n}\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "result"
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            # Bytes no rerun writes, so the checks below tell the old file from a new one.
+            previous = b"previous run\n"
+            prefix.with_suffix(".vcf.gz").write_bytes(previous)
+            proc = subprocess.Popen(
+                [str(BEAGLE), "nthreads=2", "seed=-99999", f"gt={ROOT / 'data/ref.vcf.gz'}", f"out={prefix}"],
+                env=interposer(root / "slow_mkdtemp.dylib", slow_mkdtemp, "mkdtemp"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + 20
+                while not list(root.glob("result.tmp.*")):
+                    self.assertIsNone(proc.poll(), "exited before staging")
+                    self.assertLess(time.monotonic(), deadline, "private directory never appeared")
+                    time.sleep(0.01)
+                # mkdtemp has returned and the handlers are not yet installed.
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=20), -signal.SIGTERM)
+            finally:
+                proc.kill()
+                proc.wait()
+            self.assertFalse(list(root.glob("result.tmp.*")))
+            self.assertEqual(prefix.with_suffix(".vcf.gz").read_bytes(), previous)
+
+    def test_interrupt_during_error_cleanup_removes_private_directory(self):
+        if sys.platform != "darwin":
+            self.skipTest("slows unlink with a macOS interposer")
+        slow_unlink = (
+            "#include <string.h>\n#include <unistd.h>\n"
+            'static int replacement_unlink(const char *p) { if (strstr(p, "/new.")) usleep(1000000); return unlink(p); }\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "result"
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            # Bytes no rerun writes, so the checks below tell the old file from a new one.
+            previous = b"previous run\n"
+            prefix.with_suffix(".vcf.gz").write_bytes(previous)
+            target = root / "target.vcf"
+            target.write_text(VCF + "1\t300\tv3\tA\n")
+            proc = subprocess.Popen(
+                [str(BEAGLE), "nthreads=2", "seed=-99999", f"gt={target}", f"out={prefix}"],
+                env=interposer(root / "slow_unlink.dylib", slow_unlink, "unlink"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                # util_exit prints before exit() runs the cleanup, whose first unlink sleeps.
+                self.assertIn("does not contain 8 tabs", proc.stderr.readline())
+                proc.send_signal(signal.SIGTERM)
+                self.assertIn(proc.wait(timeout=20), (1, -signal.SIGTERM))
+            finally:
+                proc.kill()
+                proc.wait()
+                proc.stderr.close()
+            self.assertFalse(list(root.glob("result.tmp.*")))
+            self.assertEqual(prefix.with_suffix(".vcf.gz").read_bytes(), previous)
+
+    def test_exit_during_publication_keeps_staged_files(self):
+        if sys.platform != "darwin":
+            self.skipTest("ends the process from a second thread with a macOS interposer")
+        exit_after_backup = (
+            "#include <pthread.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
+            "static void *end(void *arg) { (void)arg; exit(1); }\n"
+            "static int replacement_rename(const char *from, const char *to) {\n"
+            "    int r = rename(from, to);\n"
+            '    if (r == 0 && strstr(to, "/old.")) {\n'
+            "        pthread_t t;\n        pthread_create(&t, NULL, end, NULL);\n        for (;;) pause();\n    }\n"
+            "    return r;\n}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "result"
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            # Bytes no rerun writes, so the checks below tell the old file from a new one.
+            previous = b"previous run\n"
+            prefix.with_suffix(".vcf.gz").write_bytes(previous)
+            rerun = run(
+                {"gt": ROOT / "data/ref.vcf.gz", "out": prefix},
+                env=interposer(root / "exit.dylib", exit_after_backup, "rename"),
+            )
+            self.assertEqual(rerun.returncode, 1, rerun.stderr)
+            # The old VCF was set aside, so the new one it had not installed must stay beside it.
+            (staged,) = root.glob("result.tmp.*")
+            self.assertEqual((staged / "old.vcf.gz").read_bytes(), previous)
+            self.assertTrue((staged / "new.vcf.gz").is_file())
+
+    def test_error_on_another_thread_at_publication_removes_private_directory(self):
+        if sys.platform != "darwin":
+            self.skipTest("reports an error from a second thread with a macOS interposer")
+        # The last check before the claim starts a thread that calls util_exit and
+        # waits until it has passed util_exit's report check. That thread then
+        # sleeps in its fflush, so main claims before its exit() discards.
+        report_at_claim = (
+            "#include <dlfcn.h>\n#include <pthread.h>\n#include <stdbool.h>\n#include <stdio.h>\n"
+            "#include <string.h>\n#include <sys/stat.h>\n#include <unistd.h>\n"
+            "static __thread bool reporter;\n"
+            "static void *report(void *arg) {\n"
+            "    (void)arg;\n    reporter = true;\n"
+            '    ((void (*)(const char *, ...))dlsym(RTLD_DEFAULT, "util_exit"))("injected error");\n'
+            "    return NULL;\n}\n"
+            "static int replacement_chmod(const char *path, mode_t mode) {\n"
+            "    static bool started;\n"
+            '    if (!started && strstr(path, "/new.")) {\n'
+            '        bool (*exiting)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "util_exiting");\n'
+            "        pthread_t t;\n        started = true;\n        pthread_create(&t, NULL, report, NULL);\n"
+            "        while (!exiting()) usleep(1000);\n    }\n"
+            "    return chmod(path, mode);\n}\n"
+            "static int replacement_fflush(FILE *f) {\n"
+            "    if (reporter) sleep(1);\n    return fflush(f);\n}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "result"
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            # Bytes no rerun writes, so the checks below tell the old file from a new one.
+            previous = b"previous run\n"
+            prefix.with_suffix(".vcf.gz").write_bytes(previous)
+            rerun = run(
+                {"gt": ROOT / "data/ref.vcf.gz", "out": prefix},
+                env=interposer(root / "report.dylib", report_at_claim, "chmod", "fflush"),
+            )
+            self.assertEqual(rerun.returncode, 1, rerun.stderr)
+            self.assertIn("injected error", rerun.stderr)
+            self.assertEqual(prefix.with_suffix(".vcf.gz").read_bytes(), previous)
+            self.assertFalse(list(root.glob("result.tmp.*")))
+
+    def test_failed_restoration_keeps_new_files(self):
+        if sys.platform != "darwin":
+            self.skipTest("fails renames with a macOS interposer")
+        fail_install_and_restore = (
+            "#include <errno.h>\n#include <stdio.h>\n#include <string.h>\n"
+            "static int replacement_rename(const char *from, const char *to) {\n"
+            '    if (strstr(from, "/new.") || strstr(from, "/old.")) { errno = EACCES; return -1; }\n'
+            "    return rename(from, to);\n}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "result"
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            # Bytes no rerun writes, so the checks below tell the old file from a new one.
+            previous = b"previous run\n"
+            prefix.with_suffix(".vcf.gz").write_bytes(previous)
+            rerun = run(
+                {"gt": ROOT / "data/ref.vcf.gz", "out": prefix},
+                env=interposer(root / "fail_rename.dylib", fail_install_and_restore, "rename"),
+            )
+            self.assertEqual(rerun.returncode, 1, rerun.stderr)
+            self.assertIn("Previous output preserved at", rerun.stderr)
+            (staged,) = root.glob("result.tmp.*")
+            self.assertEqual((staged / "old.vcf.gz").read_bytes(), previous)
+            self.assertTrue((staged / "new.vcf.gz").is_file())
+
+    def test_signal_during_later_exit_work_ends_run(self):
+        if sys.platform != "darwin":
+            self.skipTest("adds a slow atexit hook with a macOS dylib")
+        # Registered before main, so exit() runs it after discard_work.
+        late_exit = (
+            "#include <fcntl.h>\n#include <stdlib.h>\n#include <unistd.h>\n"
+            "static void late(void) {\n"
+            '    close(open(getenv("LATE_MARKER"), O_WRONLY | O_CREAT, 0644));\n    sleep(3);\n}\n'
+            "__attribute__((constructor)) static void setup(void) { atexit(late); }\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "result"
+            first = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            dylib = root / "late_exit.dylib"
+            subprocess.run(["cc", "-dynamiclib", "-o", dylib, "-x", "c", "-"], input=late_exit, text=True, check=True)
+            marker = root / "in-exit"
+            proc = subprocess.Popen(
+                [str(BEAGLE), "nthreads=2", "seed=-99999", f"gt={ROOT / 'data/ref.vcf.gz'}", f"out={prefix}"],
+                env={**os.environ, "DYLD_INSERT_LIBRARIES": str(dylib), "LATE_MARKER": str(marker)},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + 20
+                while not marker.exists():
+                    self.assertIsNone(proc.poll(), "exited before the late atexit hook")
+                    self.assertLess(time.monotonic(), deadline, "the late atexit hook never ran")
+                    time.sleep(0.01)
+                sent = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=20), -signal.SIGTERM)
+                self.assertLess(time.monotonic() - sent, 2)
+            finally:
+                proc.kill()
+                proc.wait()
+
+    def test_late_sample_open_failure_preserves_previous_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "result"
+            sample = prefix.with_suffix(".sample")
+            sample.mkdir()
+            previous = {prefix.with_suffix(s): s.encode() for s in (".vcf.gz", ".vcf.gz.tbi", ".bgen", ".info")}
+            for path, data in previous.items():
+                path.write_bytes(data)
+            proc = run({"gt": ROOT / "data/ref.vcf.gz", "out": prefix, "bgen": "phased", "tbi": "true"})
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(proc.stderr.strip(), f"Error opening {sample}")
+            self.assertTrue(sample.is_dir())
+            self.assertEqual({p: p.read_bytes() for p in previous}, previous)
+            self.assertFalse(list(Path(tmp).glob("result.tmp.*")))
+
+    def test_supplied_then_estimated_phase_with_and_without_trace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target.vcf"
+            target.write_text(
+                VCF + "".join("2" + row[1:].replace("|", "/") for row in VCF.splitlines(True) if row[0] == "1")
+            )
+            outputs = []
+            for name, options in (("plain", {}), ("traced", {"trace": root})):
+                proc = run({"gt": target, "out": root / name, **options})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("Window 2 [", proc.stdout)
+                with gzip.open(root / f"{name}.vcf.gz", "rt") as f:
+                    outputs.append([line for line in f if not line.startswith("##")])
+            self.assertEqual(outputs[0], outputs[1])
+            self.assertEqual(sum(s.startswith("pd\t") for s in (root / "T3b1.txt").read_text().splitlines()), 2)
 
     def test_reserved_plink_sample(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -345,6 +802,28 @@ class OutputFailures(unittest.TestCase):
                     self.assertFalse(Path(str(prefix) + ".info").exists())
                     self.assertEqual(sample.read_text(), "untouched sample\n")
 
+    def test_late_reference_read_error(self):
+        # The first two chromosomes fit in the first reference block. An
+        # unreadable trailer in a later block must wait for its consumer.
+        header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+
+        def record(chrom, pos):
+            return f"{chrom}\t{pos}\t.\tA\tC\t.\t.\t.\tGT\t0|1\t1|0\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gt, ref = root / "target.vcf", root / "ref.vcf.gz"
+            prefix = root / "result"
+            first = header + record(1, 100) + record(2, 100) + record(2, 200)
+            gt.write_text(first)
+            data = first + "".join(record(3, pos) for pos in range(100, 310100, 100))
+            ref.write_bytes(gzip.compress(data.encode())[:-8])
+            proc = run({"gt": gt, "ref": ref, "out": prefix, "bgen": "phased", "tbi": "true"})
+            error = "java.lang.IllegalArgumentException: Window has only one position: CHROM=1 POS=100"
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(proc.stderr.strip().splitlines()[-1], error)
+            self.assertEqual(prefix.with_suffix(".log").read_text().splitlines()[-1], error)
+
     def test_nonfinite_phased_probabilities(self):
         with tempfile.TemporaryDirectory() as tmp:
             prefix = Path(tmp) / "result"
@@ -369,14 +848,18 @@ class OutputFailures(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = root / "target.vcf"
-            target.write_text(VCF)
             prefix = root / "result"
             Path(str(prefix) + ".log").symlink_to("/dev/full")
-            proc = run({"gt": target, "out": prefix, "bgen": "phased", "tbi": "true"})
-            self.assertEqual(proc.returncode, 1, proc.stderr)
-            self.assertEqual(proc.stderr.strip(), f"Error writing {prefix}.log")
-            for suffix in (".bgen", ".info", ".sample", ".vcf.gz", ".vcf.gz.tbi"):
-                self.assertGreater(Path(str(prefix) + suffix).stat().st_size, 0, suffix)
+            for chrom in ("1", "2"):
+                target.write_text(VCF.replace("\n1\t", f"\n{chrom}\t"))
+                proc = run({"gt": target, "out": prefix, "bgen": "phased", "tbi": "true"})
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(proc.stderr.strip(), f"Error writing {prefix}.log")
+                for suffix in (".vcf.gz", *OPTIONAL_SUFFIXES):
+                    self.assertGreater(prefix.with_suffix(suffix).stat().st_size, 0, suffix)
+                with gzip.open(prefix.with_suffix(".vcf.gz"), "rt") as f:
+                    self.assertEqual([row.split("\t")[0] for row in f if not row.startswith("#")], [chrom, chrom])
+                self.assertFalse(list(root.glob("result.tmp.*")))
 
 
 if __name__ == "__main__":

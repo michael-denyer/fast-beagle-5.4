@@ -118,6 +118,8 @@ e8569f6d6d6bce94 c59ff0b6dd98512a cbdced70b7de48e8 imp-phased-excls plink2
 13116aa399bcf7a3 a23fa985fc083b96 fc24f329ad2408c5 imp-plateau plink2
 5343b5b013715197 a23fa985fc083b96 e215d81e9e9736b4 imp-plateau2 phased
 c51caa1c4aecb9d2 a23fa985fc083b96 e215d81e9e9736b4 imp-plateau2 plink2
+b903b1e0d80ab806 cf8e277369afa7b8 4a09606b242db4d0 imp-ref-excls phased
+d6c60fe9690e1296 cf8e277369afa7b8 4a09606b242db4d0 imp-ref-excls plink2
 7a7d47aefdb30699 17ad823d0f6711fd a3002e2251b8a2a6 imp-seqlimit phased
 5f894bbb8c980bff 17ad823d0f6711fd a3002e2251b8a2a6 imp-seqlimit plink2
 7a7d47aefdb30699 17ad823d0f6711fd a3002e2251b8a2a6 imp-seqlimit-bref3 phased
