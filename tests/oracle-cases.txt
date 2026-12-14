@@ -85,4 +85,4 @@ imp-phased-states b0639a856998ebf2  -  ref=@ref.rest.vcf.gz gt=@target.phased.vc
 # Imputation with err=0 that leaves every state probability 0, so the imputed
 # marker has AF=NaN, which Beagle 5.4 writes as NaN.
 imp-nan           8a9a7816c37a0eaf  nonfinite  ref=@ref.nan.vcf.gz gt=@target.nan.vcf.gz err=0
-imp-ref-excls     2a628237317a4893  -  ref=@ref.excls.vcf.gz gt=@target.nan.vcf.gz excludesamples=@exclude.ref.samples
+imp-ref-excls     4cbd1f1a1f3fe136  -  ref=@ref.excls.vcf.gz gt=@target.nan.vcf.gz excludesamples=@exclude.ref.samples
