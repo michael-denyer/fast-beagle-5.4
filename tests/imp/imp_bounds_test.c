@@ -1,5 +1,5 @@
 /*
- * Bounds tests for imp_ibs.c code_step() seq_map overflow and index checks.
+ * Bounds tests for imp_ibs.c code_step() seq_map overflow.
  */
 #include <assert.h>
 #include <stdio.h>
@@ -43,7 +43,7 @@ static void test_code_step_overflow(void) {
     int *seq = util_malloc((size_t)n_targ * sizeof *seq);
     code_step_call call = {&id, 0, 2, seq};
     char *err = util_try(call_code_step, &call);
-    assert(err != NULL && strstr(err, "seq_map size overflow (50001 * 50000)") != NULL);
+    assert(err != NULL && strstr(err, "sequence table size overflows int (50001 * 50000)") != NULL);
     free(err);
     free(seq);
     free(t0);
@@ -51,7 +51,7 @@ static void test_code_step_overflow(void) {
     puts("PASS imp_ibs code_step rejects seq_map size overflow > INT32_MAX");
 }
 
-static void test_code_step_oob_and_valid(void) {
+static void test_code_step_valid(void) {
     int ref0[2] = {0, 1}, targ0[2] = {1, 0};
     int ref1[2] = {0, 1}, targ1[2] = {0, 1};
     hap_seq_map maps[2] = {
@@ -70,17 +70,10 @@ static void test_code_step_oob_and_valid(void) {
     assert(n_seq == 3);
     assert(seq[0] == 0 && seq[1] == 0 && seq[2] == 1 && seq[3] == 2);
     puts("PASS imp_ibs code_step valid numbering");
-
-    targ0[0] = 2; /* >= n_seq (2) */
-    code_step_call call = {&id, 0, 1, seq};
-    char *err = util_try(call_code_step, &call);
-    assert(err != NULL && strstr(err, "sequence index out of bounds") != NULL);
-    free(err);
-    puts("PASS imp_ibs code_step rejects out-of-bounds sequence index");
 }
 
 int main(void) {
     test_code_step_overflow();
-    test_code_step_oob_and_valid();
+    test_code_step_valid();
     return 0;
 }

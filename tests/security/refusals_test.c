@@ -73,7 +73,7 @@ static void write_utf(FILE *f, const char *s) {
 }
 
 static void open_bref3(void *arg) {
-    sample_file_it it = bref3_it_open((const char *)arg, NULL, NULL);
+    sample_file_it it = bref3_it_open((const char *)arg, NULL);
     sample_file_it_close(it);
 }
 

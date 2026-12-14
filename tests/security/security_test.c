@@ -124,8 +124,8 @@ static void test_bref3_geometric_growth(void) {
     write_be32(f, 0);           /* end-of-data sentinel */
     assert(fclose(f) == 0);
 
-    /* Unfiltered read. */
-    sample_file_it it = bref3_it_open(path, NULL, NULL);
+    /* Beagle 5.4's Bref3It takes no sample filter. */
+    sample_file_it it = bref3_it_open(path, NULL);
     const samples *smp = sample_file_it_samples(it);
     assert(smp->n == n_samples);
     ref_gt_rec *rec = sample_file_it_next(it);
@@ -135,26 +135,8 @@ static void test_bref3_geometric_growth(void) {
     assert(sample_file_it_next(it) == NULL);
     sample_file_it_close(it);
 
-    /* With excluded samples (including excluding half the samples). */
-    str_set *excl = str_set_new();
-    for (int j = 0; j < n_samples; j += 2) {
-        char id[16];
-        int len = snprintf(id, sizeof id, "S%d", j);
-        str_set_index(excl, id, (size_t)len);
-    }
-    it = bref3_it_open(path, excl, NULL);
-    smp = sample_file_it_samples(it);
-    assert(smp->n == n_samples / 2);
-    rec = sample_file_it_next(it);
-    assert(rec != NULL);
-    for (int h = 0; h < n_samples; ++h) assert(ref_gt_rec_get(rec, h) == (h & 1));
-    ref_gt_rec_release(rec);
-    assert(sample_file_it_next(it) == NULL);
-    sample_file_it_close(it);
-    str_set_free(excl);
-
     unlink(path);
-    printf("PASS bref3 geometric growth (40 samples, with and without exclusions)\n");
+    printf("PASS bref3 geometric growth (40 samples)\n");
 }
 
 static void test_vcf_header_geometric_growth(void) {
