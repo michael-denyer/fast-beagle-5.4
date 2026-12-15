@@ -26,7 +26,7 @@ void basic_phase_states_init(basic_phase_states *bps, const pbwt_phase_ibs *ibs,
     bps->max_states = max_states;
     int ceil_steps = jnum_d2i(ceil((double)(1.0f / fpd->ibs_step)));
     bps->min_steps = ceil_steps > 200 ? ceil_steps : 200;
-    comp_hap_tracker_init(&bps->t, max_states, ibs->cs->n_haps);
+    comp_hap_tracker_init(&bps->t, max_states, ibs->snapshot->n_haps);
     bps->comp_haps = util_malloc((size_t)max_states * sizeof *bps->comp_haps);
     for (int j = 0; j < max_states; ++j) bps->comp_haps[j] = bit_array_new((size_t)fpd->stage1_hap_bits[fpd->n_stage1]);
     bps->column = util_malloc((size_t)max_states * sizeof *bps->column);
@@ -43,7 +43,7 @@ void basic_phase_states_free(basic_phase_states *bps) {
  * composite haplotype index. */
 static void copy_to(basic_phase_states *bps, int hap, int start, int end, int index) {
     const int *hap_bits = bps->ibs->pd->fpd->stage1_hap_bits;
-    bit_array_copy_range(bps->comp_haps[index], bps->ibs->cs->haps[hap], hap_bits[start], hap_bits[end]);
+    bit_array_copy_range(bps->comp_haps[index], bps->ibs->snapshot->haps[hap], hap_bits[start], hap_bits[end]);
 }
 
 static void add_ibs_hap(basic_phase_states *bps, int ibs_hap, int step) {
@@ -58,7 +58,7 @@ static void add_ibs_hap(basic_phase_states *bps, int ibs_hap, int step) {
  * a haplotype drawn twice used twice. Beagle 5.4 queues them at the last step,
  * not step 0; nothing reads the queue order afterwards. */
 static void fill_q_with_random_haps(basic_phase_states *bps, int sample) {
-    int n_haps = bps->ibs->cs->n_haps;
+    int n_haps = bps->ibs->snapshot->n_haps;
     int n_states = n_haps - 2 < bps->max_states ? n_haps - 2 : bps->max_states;
     if (n_states <= 0) util_exit("ERROR: there is only one sample");
     const phase_data *pd = bps->ibs->pd;
@@ -82,13 +82,12 @@ static int copy_final_ref_segs(basic_phase_states *bps) {
 }
 
 static int set_comp_ref_haps(basic_phase_states *bps, int sample) {
-    int h1 = sample << 1;
-    int h2 = h1 | 1;
+    const pbwt_ibs_pair *pairs = pbwt_sample_pairs(bps->ibs, sample);
     comp_hap_tracker_clear(&bps->t);
     for (int step = 0; step < bps->ibs->n_steps; ++step) {
-        int ibs_hap1 = bps->ibs->ibs_haps[step][h1];
+        int ibs_hap1 = pairs[step].hap[0];
         if (ibs_hap1 >= 0) add_ibs_hap(bps, ibs_hap1, step);
-        int ibs_hap2 = bps->ibs->ibs_haps[step][h2];
+        int ibs_hap2 = pairs[step].hap[1];
         if (ibs_hap2 >= 0) add_ibs_hap(bps, ibs_hap2, step);
     }
     if (comp_hap_tracker_size(&bps->t) == 0) fill_q_with_random_haps(bps, sample);
@@ -153,14 +152,15 @@ static inline __attribute__((always_inline)) void set_mismatch(column_cursor *cc
     }
 }
 
-int basic_phase_states_ibs_states(basic_phase_states *bps, int sample, uint8_t ***mismatch) {
+int basic_phase_states_ibs_states(basic_phase_states *bps, int sample, uint8_t *const mismatch[2]) {
     int n_comp_haps = set_comp_ref_haps(bps, sample);
     const int *hap_bits = bps->ibs->pd->fpd->stage1_hap_bits;
-    const uint64_t *hap1 = bps->ibs->cs->haps[sample << 1];
-    const uint64_t *hap2 = bps->ibs->cs->haps[(sample << 1) | 1];
+    const uint64_t *hap1 = bps->ibs->snapshot->haps[sample << 1];
+    const uint64_t *hap2 = bps->ibs->snapshot->haps[(sample << 1) | 1];
     column_cursor cc = {bps, n_comp_haps, -1};
     for (int m = 0; m < bps->n_markers; ++m) {
-        set_mismatches(&cc, hap1, hap2, hap_bits[m], hap_bits[m + 1], mismatch[0][m], mismatch[1][m]);
+        size_t offset = (size_t)m * bps->max_states;
+        set_mismatches(&cc, hap1, hap2, hap_bits[m], hap_bits[m + 1], mismatch[0] + offset, mismatch[1] + offset);
     }
     return n_comp_haps;
 }

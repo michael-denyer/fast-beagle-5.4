@@ -1,7 +1,7 @@
 ------------------------------- MODULE Bref3It -------------------------------
 (***************************************************************************)
-(* The record buffer of src/bref/bref3_it.c: fill (line 308), the fill in  *)
-(* bref3_it_open (329), and bref3_it_next (341), which port Beagle 5.4's   *)
+(* The record buffer of src/bref/bref3_it.c: fill (line 365), the fill in  *)
+(* bref3_it_open (386), and bref3_it_next (398), which port Beagle 5.4's   *)
 (* Bref3Reader.readBlock and Bref3It.next. A bref3 file holds NB data      *)
 (* blocks and then an end-of-data block whose record count is 0. fill      *)
 (* resets the buffer and reads blocks until one has a record that passes   *)
@@ -14,6 +14,7 @@
 (* (45), as Java's EOFException does at the end of the file. The caller    *)
 (* calls bref3_it_next twice after the first NULL. Each step is one call   *)
 (* or one block read.                                                      *)
+(* Source read at e836824.                                                 *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 

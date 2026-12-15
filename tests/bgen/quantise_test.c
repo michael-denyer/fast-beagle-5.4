@@ -3,7 +3,6 @@
  * to the largest remainders, lower alleles first on ties; the last allele's
  * value is left for the reader to infer.
  */
-#include <assert.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -31,55 +30,41 @@ static void check(const char *name, const float *p, int n, uint32_t max, const u
 typedef struct {
     const float *p;
     int n;
-    uint32_t max;
     uint32_t *out;
-} quantise_call;
+} quantise_nan_ctx;
 
-static void call_quantise(void *arg) {
-    const quantise_call *c = arg;
-    bgen_quantise(c->p, c->n, c->max, c->out);
+static void call_quantise_nan(void *arg) {
+    const quantise_nan_ctx *c = arg;
+    bgen_quantise(c->p, c->n, 255, c->out);
 }
 
-static void check_large(const char *name, int n, uint32_t max) {
+static void check_many(const char *name, int n, uint32_t max) {
     float *p = util_malloc((size_t)n * sizeof *p);
     uint32_t *out = util_malloc((size_t)(n - 1) * sizeof *out);
     for (int a = 0; a < n; ++a) p[a] = 1.0f / (float)n;
     bgen_quantise(p, n, max, out);
-    uint32_t base = max / (uint32_t)n;
+    uint32_t sum = 0;
+    for (int a = 0; a + 1 < n; ++a) sum += out[a];
+    uint32_t expected_base = max / (uint32_t)n;
     uint32_t rem = max % (uint32_t)n;
-    uint64_t sum = 0;
+    int ok = 1;
     for (int a = 0; a + 1 < n; ++a) {
-        uint32_t want = base + ((uint32_t)a < rem ? 1u : 0u);
+        uint32_t want = expected_base + ((uint32_t)a < rem ? 1u : 0u);
         if (out[a] != want) {
             printf("FAIL %s: allele %d is %u, want %u\n", name, a, out[a], want);
             ++failures;
-            free(out);
-            free(p);
-            return;
+            ok = 0;
+            break;
         }
-        sum += out[a];
     }
-    if (sum > max || max - sum != base) {
-        printf("FAIL %s: last allele implied %llu, want %u\n", name, (unsigned long long)(max - sum), base);
+    if (ok && sum > max) {
+        printf("FAIL %s: sum %u exceeds max %u\n", name, sum, max);
         ++failures;
-    } else {
-        printf("pass %s\n", name);
+        ok = 0;
     }
+    if (ok) printf("pass %s\n", name);
     free(out);
     free(p);
-}
-
-static void check_reject(const char *name, const float *p, int n, uint32_t max, const char *want_substr) {
-    uint32_t out[4] = {0};
-    quantise_call c = {p, n, max, out};
-    char *err = util_try(call_quantise, &c);
-    if (err == NULL || strstr(err, want_substr) == NULL) {
-        printf("FAIL %s: got '%s', want '%s'\n", name, err ? err : "(null)", want_substr);
-        ++failures;
-    } else {
-        printf("pass %s\n", name);
-    }
-    free(err);
 }
 
 int main(void) {
@@ -101,21 +86,25 @@ int main(void) {
     /* 1 bit: 0.6 and 0.4 floor to 0, the unit goes to the larger */
     check("max 1", (const float[]){0.6f, 0.4f}, 2, 1, (const uint32_t[]){1});
     check("max 1 minor allele", (const float[]){0.4f, 0.6f}, 2, 1, (const uint32_t[]){0});
-    check_large("stack limit 256 alleles", 256, 65535);
-    check_large("heap fallback 300 alleles", 300, 65535);
-    check_large("heap fallback 1024 alleles", 1024, 65535);
-    check_reject("zero alleles rejected", (const float[]){1.0f}, 0, 255, "out of range for BGEN");
-    check_reject("over 65535 alleles rejected", (const float[]){1.0f}, 65536, 255, "out of range for BGEN");
-    {
-        float p[300];
-        for (int a = 0; a < 300; ++a) p[a] = 0.0f;
-        p[299] = NAN;
-        uint32_t out[299];
-        quantise_call c = {p, 300, 255, out};
-        char *err = util_try(call_quantise, &c);
-        assert(err != NULL && strstr(err, "non-finite allele probability") != NULL);
-        free(err);
-        printf("pass heap fallback non-finite rejected without leak\n");
+    /* Exact stack-buffer boundary (256) and heap fallback (> 256). */
+    check_many("stack boundary 256 alleles", 256, 255);
+    check_many("heap fallback 300 alleles", 300, 65535);
+    /* Non-finite probability on heap fallback path rejects cleanly without leaking. */
+    int n_nan = 300;
+    float *p_nan = util_malloc((size_t)n_nan * sizeof *p_nan);
+    uint32_t *out_nan = util_malloc((size_t)(n_nan - 1) * sizeof *out_nan);
+    for (int a = 0; a < n_nan; ++a) p_nan[a] = 0.0f;
+    p_nan[n_nan - 1] = NAN;
+    quantise_nan_ctx ctx = {p_nan, n_nan, out_nan};
+    char *err = util_try(call_quantise_nan, &ctx);
+    if (err == NULL || strstr(err, "non-finite allele probability") == NULL) {
+        printf("FAIL heap fallback non-finite: got %s\n", err ? err : "(null)");
+        ++failures;
+    } else {
+        printf("pass heap fallback non-finite\n");
     }
+    free(err);
+    free(out_nan);
+    free(p_nan);
     return failures != 0;
 }

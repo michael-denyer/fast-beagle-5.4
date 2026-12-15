@@ -18,6 +18,7 @@
 (* there is no window-markers cap, no overlap-markers bound on the overlap *)
 (* search and no check that a window advances. empty_window_error and      *)
 (* Java's empty-window exception end the chain at pc = "empty".            *)
+(* Source read at e836824.                                                 *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 

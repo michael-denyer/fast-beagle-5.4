@@ -9,7 +9,7 @@
 (* tla/BgenCleanup.tla, which this spec instantiates rather than restates. *)
 (* Init chooses the mode, each record's chromosome and kind, where windows *)
 (* start, and which windows begin with an overlap record from the          *)
-(* chromosome before (the comment at make_window in                        *)
+(* chromosome before (the comment at take_window in                        *)
 (* src/vcf/sliding_window.c), whose chromosome window_writer_begin_window  *)
 (* then checks. A Beagle 5.4 window can hold only records carried from the *)
 (* window before and put none; its check is of a chromosome already        *)
@@ -19,6 +19,7 @@
 (* step (Fail); the checks and the zero-variant test exit by themselves.   *)
 (* As in tla/BgenCleanup.tla, the main thread can keep going while exit()  *)
 (* runs on another thread.                                                 *)
+(* Source read at e836824.                                                 *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 

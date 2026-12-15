@@ -4,7 +4,7 @@
 (* vcf_index_add (with parse) and vcf_index_write, as window_writer.c      *)
 (* calls them. window_writer_open writes the header lines and then calls   *)
 (* vcf_index_new with the offset after them, so header lines never reach   *)
-(* vcf_index_add. put (window_writer.c:417) calls vcf_index_add for each   *)
+(* vcf_index_add. put (window_writer.c:400) calls vcf_index_add for each   *)
 (* record line, with the offset after its newline, and window_writer_close *)
 (* calls vcf_index_write. A record line reaches the '#' branch only when   *)
 (* its CHROM starts with '#'. Offsets are counted in lines: 0 is the end   *)
@@ -14,6 +14,7 @@
 (* one. The reference is htslib's tbx_index, which ends the header at the  *)
 (* last '#' line before the first other line, skips later '#' lines, and   *)
 (* fails on a line it cannot parse.                                        *)
+(* Source read at d5b55a7.                                                 *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 

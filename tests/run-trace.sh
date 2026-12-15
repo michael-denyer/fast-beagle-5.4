@@ -16,11 +16,9 @@ source "$ROOT/tests/cases.sh"
 OUTDIR=$1
 shift
 
-check_selection "$ROOT/tests/oracle-cases.txt" "$ROOT/tests/trace-cases.txt" || exit 1
+plan=$(case_plan --skip "${SKIP:-}" "$ROOT/tests/oracle-cases.txt" "$ROOT/tests/trace-cases.txt") || exit 1
 fail=0
 while read -r name expected _ args; do
-  selected "$name" || continue
-  [[ " ${SKIP:-} " == *" $name "* ]] && continue
   dir="$OUTDIR/$name"
   mkdir -p "$dir"
   case_run "$args" "$dir/out" "${NTHREADS:-2}" "${@//\{trace\}/$dir}"
@@ -33,5 +31,5 @@ while read -r name expected _ args; do
     echo "FAIL $name exit=$rc, want $expected" >&2
     fail=1
   fi
-done < <(cases "$ROOT/tests/oracle-cases.txt" "$ROOT/tests/trace-cases.txt")
+done <<< "$plan"
 exit $fail
