@@ -285,6 +285,22 @@ Two GitHub Actions workflows define the same checks:
   - The `gate` job is the one check that a pull request must pass. It passes when every `check` job passed, or when the plan ran no checks. It fails in every other case, including a failed or cancelled plan.
 - `.github/workflows/lint.yml` runs every hook in `.pre-commit-config.yaml` on the macOS runner.
 
+When the repository variable `MACOS_RUNNER` holds a JSON `runs-on` value, such as `["self-hosted","macOS","ARM64"]`, the macOS `check` jobs and the `prek` job run there instead of on `macos-latest`. It is for times when GitHub's macOS runners are short. It moves pushes to `main`, manual runs, and pull requests that the repository owner opens from a branch of this repository. Every other run stays on `macos-latest`, including pull requests from forks or from Dependabot. Before you set it:
+
+- Register the runner for this repository only, under a dedicated standard macOS account with no SSH keys, GitHub token, cloud credentials or keychain items. Each job runs as that account and can read its files.
+- Give the runner no GitHub-hosted label such as `macos-latest`, so that no job that asks for a hosted runner can reach it.
+- Install htslib and the Xcode command line tools in that account first. Otherwise the gate runs `brew install htslib` there.
+- Keep the Mac awake while the variable is set. One runner takes the macOS jobs one at a time, and the required `gate` and `prek` checks wait for it.
+
+While the variable is set:
+
+- Pull requests opened with the owner's account run on the runner as soon as they are pushed, before anyone reviews them. That includes pull requests that tools open with the owner's token. Manual runs on any branch run there too.
+- The variable's conditions do not keep fork code off the runner, because a fork's pull request can edit the workflows to ask for a self-hosted runner. The repository setting that makes every outside contributor's run wait for approval only pauses that run. Read the changes of every fork run before you approve it or re-run it, and approve none that changes `.github/workflows`.
+- `prek` runs without its cache and verbose log on a self-hosted runner, so the account's prek store never reaches this public repository's Actions cache.
+- `release.yml` keeps its GitHub-hosted runners. Its `macos-pkg` job signs and notarises the installer with the `apple-signing` environment's secrets, which must not reach a self-hosted machine.
+
+When the shortage is over, unset the variable first and then remove the runner. A variable left set with no runner leaves every run it moves waiting.
+
 ## Run the lint hooks
 
 `.pre-commit-config.yaml` runs actionlint, zizmor, shellcheck, ruff, typos, markdownlint and the standard file checks. It skips `third_party/`, `java/src/` and `src/jcompat/fdlibm/`, which stay as upstream wrote them. Install [prek](https://github.com/j178/prek) (`brew install prek`), then:
