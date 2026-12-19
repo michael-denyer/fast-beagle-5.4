@@ -501,7 +501,8 @@ class OutputFailures(unittest.TestCase):
             self.skipTest("reports an error from a second thread with a macOS interposer")
         # The last check before the claim starts a thread that calls util_exit and
         # waits until it has passed util_exit's report check. That thread then
-        # sleeps in its fflush, so main claims before its exit() discards.
+        # sleeps in its first fflush, so main claims before its exit() discards.
+        # Only the first: a --coverage build's exit flushes a .gcda file per object.
         report_at_claim = (
             "#include <dlfcn.h>\n#include <pthread.h>\n#include <stdbool.h>\n#include <stdio.h>\n"
             "#include <string.h>\n#include <sys/stat.h>\n#include <unistd.h>\n"
@@ -518,7 +519,9 @@ class OutputFailures(unittest.TestCase):
             "        while (!exiting()) usleep(1000);\n    }\n"
             "    return chmod(path, mode);\n}\n"
             "static int replacement_fflush(FILE *f) {\n"
-            "    if (reporter) sleep(1);\n    return fflush(f);\n}\n"
+            "    static bool slept;\n"
+            "    if (reporter && !slept) {\n        slept = true;\n        sleep(1);\n    }\n"
+            "    return fflush(f);\n}\n"
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
