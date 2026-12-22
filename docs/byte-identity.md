@@ -102,7 +102,7 @@ Beagle's output depends on the exact behaviour of Java library code. `src/jcompa
 
 ### Platforms
 
-`tests/check-local.sh` runs the lint hooks, then every check in `tests/gate-steps.sh` natively on macOS arm64 and again on Linux x86_64 in docker. The Linux leg uses the `eclipse-temurin:21-jdk` image with the distribution's gcc. The GitHub Actions workflow `.github/workflows/gate.yml` runs the same list on Linux x86_64 and macOS arm64 for pull requests, and on Linux x86_64 alone for pushes to `main` ([run the pre-merge gate](testing.md#run-the-pre-merge-gate)). Every oracle hash is the same on both platforms, because both run the same case table.
+`tests/check-local.sh` runs the lint hooks, then every check in `tests/gate-steps.sh` natively on macOS arm64 and again on Linux x86_64 in docker. The Linux leg uses the `eclipse-temurin:21-jdk` image with the distribution's gcc. The GitHub Actions workflow `.github/workflows/gate.yml` runs checks from the same list on Linux x86_64 and macOS arm64 for pull requests and manual runs, and on Linux x86_64 alone for pushes to `main` and nightly runs. Pushes to `main` and some pull requests run a shorter tier ([run the pre-merge gate](testing.md#run-the-pre-merge-gate)). Every oracle hash is the same on both platforms, because both run the same case table.
 
 The release workflow runs `tests/check-oracle.sh` on the binaries that users install: the conda package and the static binary, each on Linux x86_64, Linux arm64 and macOS arm64. [Releases](release.md) describes it.
 
